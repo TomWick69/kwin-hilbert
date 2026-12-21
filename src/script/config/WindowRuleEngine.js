@@ -6,7 +6,7 @@
  * ============================================================================
  * Hilbert: Window Rule Engine
  * ============================================================================
- * Evaluates application windows against the JSON rules matrix to decide
+ * Evaluates application windows against pre-compiled rule matchers to decide
  * tiling vs. floating vs. ignoring.
  */
 
@@ -48,27 +48,40 @@ export class WindowRuleEngine {
         const regexSources = [];
         const extraRegexes = [];
         const substrings = [];
-        const metaRe = /[\^$.*+?()[\]{}|\\]/;
+        // Unambiguous regex syntax (avoids misinterpreting literal titles like "App (Beta)", "v1.0", "C++", or "Save?" as RegExp)
+        const regexIntentRe = /(?:^\^|\$$|\.\*|\.\+|\.\?|\\[dDwWsSbB.^$*+?()[\]{}|\\]|\[[^\]]+\]|\{[\d,]+\}|\|)/;
         const backRefRe = /\\[1-9]/;
 
         for (let i = 0; i < rawItems.length; i++) {
             const item = rawItems[i].trim();
             if (!item) continue;
-            if (exactByDefault && !metaRe.test(item)) {
-                exacts.push(item.toLowerCase());
-                continue;
-            }
+
+            // Explicit /pattern/ wrapper forces regex when regex mode is enabled
+            let regexPattern = null;
             if (useRegex) {
+                if (item.length > 2 && item.charAt(0) === "/" && item.charAt(item.length - 1) === "/") {
+                    regexPattern = item.slice(1, -1);
+                } else if (regexIntentRe.test(item)) {
+                    regexPattern = item;
+                }
+            }
+
+            if (regexPattern !== null) {
                 try {
-                    const compiled = new RegExp(item, "i");
-                    if (backRefRe.test(item)) {
+                    const compiled = new RegExp(regexPattern, "i");
+                    if (backRefRe.test(regexPattern)) {
                         extraRegexes.push(compiled);
                     } else {
-                        regexSources.push("(?:(?:" + item + "))");
+                        regexSources.push("(?:(?:" + regexPattern + "))");
                     }
+                    continue;
                 } catch (e) {
-                    substrings.push(item.toLowerCase());
+                    // Fall through to literal matching on invalid regex
                 }
+            }
+
+            if (exactByDefault) {
+                exacts.push(item.toLowerCase());
             } else {
                 substrings.push(item.toLowerCase());
             }
@@ -172,14 +185,12 @@ export class WindowRuleEngine {
     evaluateWindow(window) {
         if (!window) return "ignore";
 
-        // Built-in safety checks from Krohnkite & Karousel: skip non-normal, special, unmanaged, internal (pid <= 0), popups, lock/splash, dock, and full-screen geometries
         if (!window.normalWindow || window.specialWindow || window.splash || window.lockScreen || window.onScreenDisplay || window.popupWindow || window.dock || window.fullScreen) {
             return "ignore";
         }
         if (typeof window.managed !== "undefined" && !window.managed) {
             return "ignore";
         }
-        // In KWin integer enum Workspace::Layer, 2 is NormalLayer (0=Desktop, 10=Screenlocker, etc.). Skip any non-normal layer immediately.
         if (typeof window.layer === "number" && window.layer !== 2) {
             return "ignore";
         }
@@ -193,21 +204,26 @@ export class WindowRuleEngine {
         const aid = window.appId || "";
         const role = window.windowRole ? String(window.windowRole) : (window.windowType ? String(window.windowType) : "");
 
-        // Comprehensive lockscreen and safety ignores (check class/appId/role without allocating when possible)
+        // Built-in Plasma/Wayland system component safety ignores (anchored so normal apps like "my-greeter-tool" are never caught)
         const safetyRe = WindowRuleEngine.SAFETY_REGEX;
-        if ((rc && safetyRe.test(rc)) || (rn && rn !== rc && safetyRe.test(rn)) || (dfn && dfn !== rc && safetyRe.test(dfn)) || (aid && aid !== rc && safetyRe.test(aid)) || (role && safetyRe.test(role))) {
+        if ((rc && safetyRe.test(rc)) ||
+            (rn && rn !== rc && safetyRe.test(rn)) ||
+            (dfn && dfn !== rc && dfn !== rn && safetyRe.test(dfn)) ||
+            (aid && aid !== rc && aid !== rn && aid !== dfn && safetyRe.test(aid)) ||
+            (role && safetyRe.test(role))) {
             return "ignore";
         }
 
         this._ensureCompiled();
 
+        // Test each identity field individually so anchored regexes (e.g. ^firefox$) work and cross-field false matches are impossible
         if (this._classMatcher && !this._classMatcher.empty) {
-            let classIdentity = rc;
-            if (rn && rn !== rc) classIdentity = classIdentity ? (classIdentity + " " + rn) : rn;
-            if (dfn && dfn !== rc && dfn !== rn) classIdentity = classIdentity ? (classIdentity + " " + dfn) : dfn;
-            if (aid && aid !== rc && aid !== rn && aid !== dfn) classIdentity = classIdentity ? (classIdentity + " " + aid) : aid;
-            if (role) classIdentity = classIdentity ? (classIdentity + " " + role) : role;
-            if (this._testCompiledMatcher(classIdentity, this._classMatcher)) {
+            const m = this._classMatcher;
+            if ((rc && this._testCompiledMatcher(rc, m)) ||
+                (rn && rn !== rc && this._testCompiledMatcher(rn, m)) ||
+                (dfn && dfn !== rc && dfn !== rn && this._testCompiledMatcher(dfn, m)) ||
+                (aid && aid !== rc && aid !== rn && aid !== dfn && this._testCompiledMatcher(aid, m)) ||
+                (role && role !== rc && role !== rn && this._testCompiledMatcher(role, m))) {
                 return "ignore";
             }
         }
@@ -222,13 +238,12 @@ export class WindowRuleEngine {
         const compiledRules = this._compiledRules;
         for (let i = 0; i < compiledRules.length; i++) {
             const rule = compiledRules[i];
-            if (rule.rcRe && !rule.rcRe.test(rc)) continue;
+            if (rule.rcRe && !(rule.rcRe.test(rc) || (rn && rn !== rc && rule.rcRe.test(rn)) || (aid && aid !== rc && rule.rcRe.test(aid)))) continue;
             if (rule.capRe && !rule.capRe.test(caption)) continue;
             if (rule.hasDialog && window.dialog !== rule.dialog) continue;
             return rule.action;
         }
 
-        // By default, only true modal or transient child dialogs float; normal app windows tile
         if (window.modal || window.dialog || window.transient || window.transientFor) {
             return "float";
         }
@@ -240,38 +255,6 @@ export class WindowRuleEngine {
         if (!value || !configString) return false;
         return this._testCompiledMatcher(value, this._compileList(configString, useRegex, exactByDefault));
     }
-
-    /**
-     * Checks whether a window matches a JSON rule filter object.
-     * Supports exact string match or regex matching for resourceClass/caption.
-     * @param {KWin.Window} window
-     * @param {Object} matchFilter
-     */
-    matchesRule(window, matchFilter) {
-        if (!matchFilter) return false;
-
-        if (matchFilter.resourceClass) {
-            const pattern = new RegExp(matchFilter.resourceClass, "i");
-            if (!pattern.test(window.resourceClass || "")) {
-                return false;
-            }
-        }
-
-        if (matchFilter.caption) {
-            const pattern = new RegExp(matchFilter.caption, "i");
-            if (!pattern.test(window.caption || "")) {
-                return false;
-            }
-        }
-
-        if (typeof matchFilter.dialog === "boolean") {
-            if (window.dialog !== matchFilter.dialog) {
-                return false;
-            }
-        }
-
-        return true;
-    }
 }
 
-WindowRuleEngine.SAFETY_REGEX = /kscreenlocker|sddm|greeter|krunner|yakuake|spectacle|ksmserver|plasmashell|xwaylandvideobridge|polkit/i;
+WindowRuleEngine.SAFETY_REGEX = /^(?:(?:org\.kde\.)?(?:kscreenlocker(?:_greet)?|sddm-greeter(?:-qt6)?|krunner|yakuake|spectacle|ksmserver|plasmashell|xwaylandvideobridge|polkit-kde-authentication-agent-1)|polkit-.*-agent.*|xwaylandvideobridge)$/i;

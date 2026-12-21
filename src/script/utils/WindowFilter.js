@@ -27,7 +27,9 @@ export class WindowFilter {
         const isSingleScreen = !(typeof workspace !== "undefined" && workspace.screens && workspace.screens.length > 1);
         const validWindows = [];
 
-        // Single pass: fast-fail on any lockscreen/greeter while collecting valid tiled windows for this surface
+        // Compute usable area ONCE (excludes thick panels/docks) so legitimately maximized windows are never falsely flagged as stale
+        const usableArea = output ? WorkspaceUtils.getUsableArea(output, null) : null;
+
         for (let i = 0; i < len; i++) {
             const w = allWin[i];
             if (!w) continue;
@@ -42,8 +44,7 @@ export class WindowFilter {
                 continue;
             }
 
-            // Allow startup-maximized windows through during their spawn unmaximize window so Hilbert can unmaximize & tile them cleanly.
-            // Also heal stale KWin maximizeMode flags where the window is NOT actually maximized on screen (e.g. half-width with maxMode=3).
+            // Allow startup-maximized windows through during spawn unmaximize window; heal genuinely stale maximizeMode flags
             const maxMode = w.maximizeMode;
             if (typeof maxMode === "number" && maxMode !== 0) {
                 const unmaxUntil = w._hilbertSpawnUnmaxUntil;
@@ -51,10 +52,10 @@ export class WindowFilter {
                 if (!isStartupUnmax) {
                     const isTransitioning = !!(w._hilbertMaxChangingUntil && now < w._hilbertMaxChangingUntil);
                     const fg = w.frameGeometry;
-                    const outGeo = output ? output.geometry : null;
-                    const staleMaxFlag = !isTransitioning && fg && outGeo && (
-                        ((maxMode & 2) !== 0 && fg.width < outGeo.width - 120) ||
-                        ((maxMode & 1) !== 0 && fg.height < outGeo.height - 180)
+                    const refArea = usableArea || (output ? output.geometry : null);
+                    const staleMaxFlag = !isTransitioning && fg && refArea && (
+                        ((maxMode & 2) !== 0 && fg.width < refArea.width - 120) ||
+                        ((maxMode & 1) !== 0 && fg.height < refArea.height - 180)
                     );
                     if (staleMaxFlag) {
                         TileNodeUtils.untileWindow(w, true);
@@ -88,5 +89,6 @@ export class WindowFilter {
     }
 }
 
-WindowFilter.LOCKSCREEN_REGEX = /kscreenlocker|sddm|greeter/i;
-WindowFilter.IGNORE_REGEX = /kscreenlocker|sddm|greeter|polkit/i;
+// Anchored exact system lockscreen/greeter identifiers so normal apps like "my-greeter-tool" never freeze tiling
+WindowFilter.LOCKSCREEN_REGEX = /^(?:(?:org\.kde\.)?(?:kscreenlocker(?:_greet)?|sddm-greeter(?:-qt6)?)|lockscreen)$/i;
+WindowFilter.IGNORE_REGEX = /^(?:(?:org\.kde\.)?(?:kscreenlocker(?:_greet)?|sddm-greeter(?:-qt6)?|polkit-kde-authentication-agent-1)|polkit-.*-agent.*)$/i;

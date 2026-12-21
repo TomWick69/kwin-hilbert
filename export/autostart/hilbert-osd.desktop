@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Exec=/bin/sh -c '$HOME/kwin-hilbert/src/osd/hilbert-osd'
+Exec=sh -c 'exec "$HOME/.local/bin/hilbert-osd"'
 Hidden=false
 NoDisplay=false
 Terminal=false

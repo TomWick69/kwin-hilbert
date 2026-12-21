@@ -8,7 +8,24 @@
 import { WorkspaceUtils } from "../utils/WorkspaceUtils.js";
 import { TileNodeUtils } from "../utils/TileNodeUtils.js";
 import { GeometryUtils } from "../utils/GeometryUtils.js";
+
 export function applyEngineWindowEvents(HilbertEngine) {
+    HilbertEngine.prototype._removeWindowConn = function(window, sig, fn) {
+        if (!window || !fn) return;
+        if (sig && typeof sig.disconnect === "function") {
+            try { sig.disconnect(fn); } catch (e) {}
+        }
+        if (this._windowConns && this._windowConns.has(window)) {
+            const conns = this._windowConns.get(window);
+            for (let i = conns.length - 1; i >= 0; i--) {
+                if (conns[i].fn === fn && conns[i].signal === sig) {
+                    conns.splice(i, 1);
+                    break;
+                }
+            }
+        }
+    };
+
     HilbertEngine.prototype._getTiledWindowsForSurface = function(output, desktop, surfaceId) {
         const ordered = this.windowOrderMap ? this.windowOrderMap.get(surfaceId) : null;
         if (ordered && ordered.length > 0) {
@@ -37,11 +54,12 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }
         }
         return this.registry.sortWindows(windows, true);
-    }
+    };
 
     HilbertEngine.prototype.connectWindowSignals = function(window) {
         if (!window || window._hilbertConnected) return;
         window._hilbertConnected = true;
+        window._hilbertLastOutput = window.output || null;
 
         const self = this;
         const conns = [];
@@ -63,13 +81,12 @@ export function applyEngineWindowEvents(HilbertEngine) {
         };
 
         const checkReEvaluate = () => {
-            if (self._destroyed || self.closingWindows.has(window) || !window.normalWindow) return;
+            if (self._destroyed || self.isPaused || self.closingWindows.has(window) || !window.normalWindow) return;
             const entry = self.registry.getEntry(window);
             if (!entry) return;
 
-            // If an app self-maximizes during startup (e.g. Electron/Chromium/LibreOffice restoring last maximized state), immediately unmaximize and retile it
             const maxMode = window.maximizeMode;
-            if (entry.state === "tiled" && typeof maxMode === "number" && maxMode !== 0 && window._hilbertSpawnUnmaxUntil && Date.now() < window._hilbertSpawnUnmaxUntil) {
+            if (!window.fullScreen && entry.state === "tiled" && typeof maxMode === "number" && maxMode !== 0 && window._hilbertSpawnUnmaxUntil && Date.now() < window._hilbertSpawnUnmaxUntil) {
                 TileNodeUtils.untileWindow(window, true);
                 self._retileWindowDesktops(window);
                 return;
@@ -80,6 +97,8 @@ export function applyEngineWindowEvents(HilbertEngine) {
             const targetState = newAction === "tile" ? "tiled" : (newAction === "float" ? "floating" : "ignored");
 
             if (targetState === currentState) return;
+            // Respect explicit user float/tile toggles unless entering/leaving fullscreen or matching ignore
+            if (entry.userOverridden && targetState !== "ignored" && !entry.ignoredDueToFullScreen) return;
 
             if (targetState === "ignored") {
                 cancelGraceTimer();
@@ -89,15 +108,23 @@ export function applyEngineWindowEvents(HilbertEngine) {
                 self._retileWindowDesktops(window);
             } else if (targetState === "tiled") {
                 if (currentState === "ignored") {
-                    // Prevent duplicate stacked grace timers when multiple signals (e.g. captionChanged) fire
-                    if (window._hilbertGraceTimer) return;
                     const fromFullScreen = !!(entry.ignoredDueToFullScreen && !window.fullScreen);
+                    // Zero-gap restore when Meta+F explicitly exited fullscreen
+                    if (fromFullScreen && window._hilbertImmediateExitFullScreen) {
+                        cancelGraceTimer();
+                        window._hilbertImmediateExitFullScreen = false;
+                        entry.ignoredDueToFullScreen = false;
+                        self.registry.setState(window, "tiled");
+                        self._retileWindowDesktops(window);
+                        return;
+                    }
+                    if (window._hilbertGraceTimer) return;
                     const graceMs = fromFullScreen ? 120 : 500;
                     window._hilbertGraceUntil = Date.now() + graceMs;
                     const h = self.kwinSetTimeout(() => {
                         self._untrackWindowTimer(window, h);
                         window._hilbertGraceTimer = null;
-                        if (self._destroyed || !window || self.closingWindows.has(window) || !window.normalWindow) return;
+                        if (self._destroyed || self.isPaused || !window || self.closingWindows.has(window) || !window.normalWindow) return;
                         const reAction = self.ruleEngine.evaluateWindow(window);
                         const currentEntry = self.registry.getEntry(window);
                         if (reAction === "tile" && currentEntry && currentEntry.state !== "tiled") {
@@ -132,7 +159,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
         };
 
         const onMaximizeChanged = () => {
-            if (self._destroyed || self.closingWindows.has(window) || !window.normalWindow) return;
+            if (self._destroyed || self.isPaused || self.closingWindows.has(window) || !window.normalWindow) return;
             const entry = self.registry.getEntry(window);
             if (!entry) return;
 
@@ -147,7 +174,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
                     self.kwinClearTimeout(window._niriDriftTimer);
                     window._niriDriftTimer = null;
                 }
-                // Only auto-unmaximize during the initial 3s spawn window (e.g. Electron/Chromium restoring maximized state)
                 if (entry.state === "tiled" && window._hilbertSpawnUnmaxUntil && Date.now() < window._hilbertSpawnUnmaxUntil) {
                     TileNodeUtils.untileWindow(window, true);
                     self._retileWindowDesktops(window);
@@ -155,21 +181,59 @@ export function applyEngineWindowEvents(HilbertEngine) {
                 return;
             }
 
-            // Transitioned from maximized -> unmaximized: retile so window smoothly re-enters its layout slot
             if (wasMax && entry.state === "tiled") {
                 window._hilbertMaxChangingUntil = 0;
                 self._retileWindowDesktops(window);
             }
         };
 
+        const onOutputChanged = () => {
+            const prevOut = window._hilbertLastOutput;
+            const newOut = window.output;
+            window._hilbertLastOutput = newOut;
+            if (self._destroyed || self.isPaused || self._isRetiling || self.closingWindows.has(window)) return;
+            const entry = self.registry.getEntry(window);
+            if (!entry || entry.state !== "tiled") return;
+
+            if (window.move || window._hilbertResizing) {
+                if (!window._hilbertDragStartOutput && prevOut && prevOut !== newOut) {
+                    window._hilbertDragStartOutput = prevOut;
+                }
+                return;
+            }
+            if (prevOut && prevOut !== newOut) {
+                self.retileScreen(prevOut);
+            }
+            if (newOut) {
+                self.retileScreen(newOut);
+            }
+        };
+
+        const onDesktopOrActivityChanged = () => {
+            if (self._destroyed || self.isPaused || self._isRetiling || self.closingWindows.has(window)) return;
+            const entry = self.registry.getEntry(window);
+            if (!entry || entry.state !== "tiled") return;
+            // Retile current desktop on the window's output directly (the moved window may no longer be on currentDesktop)
+            const out = window.output || window._hilbertLastOutput || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
+            if (out) {
+                self.retileScreen(out);
+            }
+        };
+
         addWinConn(window.resourceClassChanged, checkReEvaluate);
         addWinConn(window.captionChanged, checkReEvaluate);
         addWinConn(window.fullScreenChanged, checkReEvaluate);
+        addWinConn(window.dialogChanged, checkReEvaluate);
+        addWinConn(window.transientChanged, checkReEvaluate);
+        addWinConn(window.outputChanged, onOutputChanged);
+        addWinConn(window.desktopsChanged, onDesktopOrActivityChanged);
+        addWinConn(window.desktopChanged, onDesktopOrActivityChanged);
+        addWinConn(window.activitiesChanged, onDesktopOrActivityChanged);
         addWinConn(window.maximizedAboutToChange, onMaximizeAboutToChange);
         addWinConn(window.maximizeModeChanged, onMaximizeChanged);
         addWinConn(window.maximizedChanged, onMaximizeChanged);
         addWinConn(window.minimizedChanged, () => {
-            if (!self._destroyed && !self.closingWindows.has(window)) {
+            if (!self._destroyed && !self.isPaused && !self.closingWindows.has(window)) {
                 self._retileWindowDesktops(window);
             }
         });
@@ -177,7 +241,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
         const onFinished = () => {
             if (self._destroyed || self._isRetiling || self.isPaused) return;
 
-            // Clean resettable 20ms trailing debounce (waits for final geometry without double-timer lag)
             if (window._hilbertOnFinishedTimer) {
                 self._untrackWindowTimer(window, window._hilbertOnFinishedTimer);
                 self.kwinClearTimeout(window._hilbertOnFinishedTimer);
@@ -187,20 +250,35 @@ export function applyEngineWindowEvents(HilbertEngine) {
             const h = self.kwinSetTimeout(() => {
                 self._untrackWindowTimer(window, h);
                 window._hilbertOnFinishedTimer = null;
-                if (self._destroyed || self._isRetiling || self.isPaused || self.closingWindows.has(window)) return;
+                const dragPrevOut = window._hilbertDragStartOutput;
+                window._hilbertDragStartOutput = null;
+                if (self._destroyed || self._isRetiling || self.isPaused || self.closingWindows.has(window)) {
+                    window._hilbertInteractiveMoved = false;
+                    return;
+                }
 
-                if (self.registry.getState(window) === "floating") return; // Disable snapback for explicitly floating windows
-                const output = window.output || workspace.activeScreen || workspace.screens[0];
+                if (self.registry.getState(window) === "floating") {
+                    window._hilbertInteractiveMoved = false;
+                    return;
+                }
+                const output = window.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
                 const currentDesktop = workspace.currentDesktop;
                 const surfaceId = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
-                if (self.layoutManager.getActiveLayoutId(surfaceId) === "floating") return; // Disable snapback for All Floating layout
+                if (self.layoutManager.getActiveLayoutId(surfaceId) === "floating") {
+                    window._hilbertInteractiveMoved = false;
+                    return;
+                }
 
                 const sortedWin = self._getTiledWindowsForSurface(output, currentDesktop, surfaceId);
                 const result = self.layoutManager.getActiveLayout(surfaceId).handleWindowInteractiveEvent(window, output, sortedWin, true);
+                window._hilbertInteractiveMoved = false;
                 if (result && result.float) {
                     print(`[Hilbert] Mouse Drag Action triggered: Untiling and Floating window '${window.caption}'`);
-                    self.registry.setState(window, "floating");
+                    self.registry.setState(window, "floating", true);
                     TileNodeUtils.untileWindow(window);
+                }
+                if (dragPrevOut && dragPrevOut !== output) {
+                    self.retileScreen(dragPrevOut);
                 }
                 self._retileWindowDesktops(window);
             }, 20);
@@ -212,17 +290,16 @@ export function applyEngineWindowEvents(HilbertEngine) {
             if (self._destroyed) return;
             if (window.resize || window.move || window.isInteractiveMoveResize) {
                 window._hilbertResizing = true;
+                if (window.move) window._hilbertInteractiveMoved = true;
             } else if (window._hilbertResizing) {
                 window._hilbertResizing = false;
                 onFinished();
             }
         });
 
-        // Fast-guarded interactive geometry listener: ZERO work for non-Niri non-resizing windows;
-        // for Niri off-screen/peeking windows, corrects KWin's keepInArea(area, partial=true) 100px pull-back without ever fighting maximize or on-screen windows.
         addWinConn(window.frameGeometryChanged, () => {
             if (self._destroyed || self._isRetiling || self.isPaused) return;
-            if (!window._hilbertResizing && !window.isInteractiveMoveResize && !window.interactiveMoveResizeStep) {
+            if (!window._hilbertResizing && !window.isInteractiveMoveResize && !window.interactiveMoveResizeStep && !window.resize) {
                 if (window._lastHilbertLayout === "niri-scrollable" && !window._niriCorrecting) {
                     const tr = window._hilbertLastTargetRect;
                     const fg = window.frameGeometry;
@@ -233,13 +310,12 @@ export function applyEngineWindowEvents(HilbertEngine) {
                 return;
             }
 
-            // Only update live split/column ratios during actual border resize (never during window drag/move!)
             if (!window.resize) return;
 
             const entry = self.registry.getEntry(window);
             if (!entry || entry.state !== "tiled") return;
 
-            const output = window.output || workspace.activeScreen || workspace.screens[0];
+            const output = window.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
             const currentDesktop = workspace.currentDesktop;
             const activeSurfaceId = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
             const activeLayoutId = self.layoutManager.getActiveLayoutId(activeSurfaceId);
@@ -251,7 +327,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
                 : self._getTiledWindowsForSurface(output, currentDesktop, activeSurfaceId);
             activeLayout.handleWindowInteractiveEvent(window, output, sortedWin, false);
         });
-    }
+    };
 
     HilbertEngine.prototype._correctNiriExternalDrift = function(window, tr, fg) {
         if (!window || this._destroyed || this._isRetiling || this.isPaused || this.closingWindows.has(window)) return;
@@ -260,8 +336,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
         if (window.fullScreen || (typeof window.maximizeMode === "number" && window.maximizeMode !== 0)) return;
         if (window._hilbertMaxChangingUntil && Date.now() < window._hilbertMaxChangingUntil) return;
 
-        // Only correct off-screen/peeking columns whose size ALREADY matches target (pure KWin keepInArea 100px pull-back).
-        // Never interfere with on-screen windows or size changes (like user-triggered maximize/unmaximize).
         if (Math.abs(fg.width - tr.width) > 12 || Math.abs(fg.height - tr.height) > 12) return;
 
         const output = window.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
@@ -271,16 +345,19 @@ export function applyEngineWindowEvents(HilbertEngine) {
             if (!isOffscreenTarget) return;
         }
 
+        const now = Date.now();
         const seq = window._hilbertTargetSeq || 0;
-        if (window._niriDriftSeq !== seq) {
+        // Reset burst counter on new target sequence OR after 250ms cooldown so future workspace clamps still get healed
+        if (window._niriDriftSeq !== seq || (window._niriDriftLastMs && (now - window._niriDriftLastMs) > 250)) {
             window._niriDriftSeq = seq;
             window._niriDriftCount = 0;
         }
         if (window._niriDriftCount >= 3) return;
         window._niriDriftCount++;
+        window._niriDriftLastMs = now;
 
         const applyPos = () => {
-            if (this._destroyed || this.closingWindows.has(window) || window._lastHilbertLayout !== "niri-scrollable") return;
+            if (this._destroyed || this.isPaused || this.closingWindows.has(window) || window._lastHilbertLayout !== "niri-scrollable") return;
             if (window.fullScreen || (typeof window.maximizeMode === "number" && window.maximizeMode !== 0)) return;
             if (window._hilbertMaxChangingUntil && Date.now() < window._hilbertMaxChangingUntil) return;
             const curTr = window._hilbertLastTargetRect;
@@ -298,7 +375,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }
         };
         applyPos();
-        // If KWin ignored a re-entrant frameGeometry write while inside checkWorkspacePosition, schedule one 16ms tick retry
+
         const afterFg = window.frameGeometry;
         if (afterFg && (Math.abs(afterFg.x - tr.x) > 4 || Math.abs(afterFg.y - tr.y) > 4) && !window._niriDriftTimer) {
             const self = this;
@@ -309,7 +386,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }, 16);
             window._niriDriftTimer = this._trackWindowTimer(window, h);
         }
-    }
+    };
 
     HilbertEngine.prototype.handleWindowAdded = function(window) {
         if (this._destroyed) return;
@@ -329,12 +406,13 @@ export function applyEngineWindowEvents(HilbertEngine) {
         if (action === "float") {
             print(`[Hilbert] Floating window matching rule: ${window.caption}`);
             this.registry.register(window, "floating");
-            TileNodeUtils.untileWindow(window);
+            this.connectWindowSignals(window);
+            if (!this.isPaused) {
+                TileNodeUtils.untileWindow(window);
+            }
             return;
         }
 
-        // Capture the focused window at spawn time so Hyprland Dwindle splits the right leaf even when opening multiple windows rapidly.
-        // On KWin 6 Wayland, windowActivated can fire right before windowAdded, so fall back to previousActiveWindow when activeWindow is already this window.
         try {
             let spawnTarget = null;
             if (typeof workspace !== "undefined" && workspace.activeWindow && workspace.activeWindow !== window) {
@@ -347,18 +425,14 @@ export function applyEngineWindowEvents(HilbertEngine) {
             window._hilbertSpawnTarget = spawnTarget;
         } catch (e) {}
 
-        // Register immediately so absoluteOrder always reflects exact chronological spawn order
         this.registry.register(window, "tiled");
 
-        // During initial engine startup scan, only register & connect signals; _init() runs one batch retile.
-        if (this._isInitializing) {
+        // During engine initialization OR while paused, only track the window & signals (never untile/unmaximize/hide/tile)
+        if (this._isInitializing || this.isPaused) {
             this.connectWindowSignals(window);
             return;
         }
 
-        // Instant Hyprland-style spawn tiling (default morphingLaunchDelay = 0):
-        // Tile synchronously inside workspace.windowAdded (which fires BEFORE effects.windowAdded on KWin 6 Wayland)
-        // so existing windows start sliding immediately and the new window never flashes at full-screen/pre-tile geometry.
         let launchDelay = 0;
         if (this.configManager && typeof this.configManager.getGeneralSettings === "function") {
             const gen = this.configManager.getGeneralSettings();
@@ -372,7 +446,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
             return;
         }
 
-        // Optional user-configured delay path (only if user explicitly sets Launch Delay > 0)
         let handled = false;
         let fallbackTimer = null;
         window._hilbertSpawnDelayActive = true;
@@ -387,7 +460,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
             try { if (window.windowShown) window.windowShown.disconnect(handler); } catch (e) {}
             const h = this.kwinSetTimeout(() => {
                 this._untrackWindowTimer(window, h);
-                if (window && !this._destroyed && !this.closingWindows.has(window)) {
+                if (window && !this._destroyed && !this.isPaused && !this.closingWindows.has(window)) {
                     delete window._hilbertSpawnDelayActive;
                     this.tileWindow(window, true);
                 }
@@ -401,7 +474,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }
         } catch (e) {}
         fallbackTimer = this._trackWindowTimer(window, this.kwinSetTimeout(handler, 20));
-    }
+    };
 
     HilbertEngine.prototype.handleWindowRemoved = function(window) {
         if (!window || this._destroyed) return;
@@ -428,18 +501,16 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }
         }
 
-        // Closing an ignored or floating window does not alter tiled layout — skip pointless full-screen retile
-        if (!wasTiled) {
+        if (!wasTiled || this.isPaused) {
             return;
         }
 
         this.closingWindows.add(window);
-        const output = (window && window.output) ? window.output : (workspace.activeScreen || workspace.screens[0]);
+        const output = (window && window.output) ? window.output : (workspace.activeScreen || (workspace.screens && workspace.screens[0]));
         if (output) {
             const self = this;
             const delay = (typeof this.animationDuration === "number" && this.animationDuration > 0) ? this.animationDuration : 0;
             if (delay <= 0) {
-                // Instant Hyprland-style close: expand remaining windows immediately while closing window fades/scales out
                 this._retileWindowDesktops(window);
                 this.kwinSetTimeout(() => {
                     self.closingWindows.delete(window);
@@ -453,11 +524,17 @@ export function applyEngineWindowEvents(HilbertEngine) {
         } else {
             this.closingWindows.delete(window);
         }
-    }
+    };
 
     HilbertEngine.prototype.tileWindow = function(window, isNewSpawn = false) {
-        if (!window) return;
-        const origOpacity = (typeof window.opacity === "number" && window.opacity > 0.05) ? window.opacity : 1.0;
+        if (!window || this.isPaused || this._destroyed) return;
+
+        // Preserve any previously saved custom opacity if tileWindow() is re-entered while zero-flash hide is active
+        const alreadyHidden = !!(this._hiddenSpawnWindows && this._hiddenSpawnWindows.has(window));
+        const origOpacity = alreadyHidden
+            ? this._hiddenSpawnWindows.get(window)
+            : ((typeof window.opacity === "number" && window.opacity > 0) ? window.opacity : 1.0);
+
         const rawFg = window.frameGeometry;
         const initialFg = rawFg ? {
             x: rawFg.x,
@@ -473,7 +550,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
         this.connectWindowSignals(window);
         window._hilbertSpawnUnmaxUntil = Date.now() + 700;
         TileNodeUtils.untileWindow(window, true);
-        const output = window.output || workspace.activeScreen || workspace.screens[0];
+        const output = window.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
         let layoutId = "dwindle";
         if (output) {
             try {
@@ -487,12 +564,8 @@ export function applyEngineWindowEvents(HilbertEngine) {
         const targetRect = window._hilbertLastTargetRect;
         const isMax = (typeof window.maximizeMode === "number" && window.maximizeMode !== 0);
 
-        // Zero-flash Wayland spawn coordination:
-        // If this newly added tiled window still has an async Wayland xdg_toplevel.configure in flight
-        // (its current frameGeometry still reflects its pre-tile full-screen/default size), hide it synchronously
-        // BEFORE effects.windowAdded runs so it never flashes at the wrong size. Once the client commits its
-        // tiled buffer (typically 10-40ms), restore opacity so hilbert_animations pops it in cleanly in place.
-        if (isNewSpawn && layoutId !== "floating") {
+        // Zero-flash Wayland spawn coordination
+        if (isNewSpawn && !alreadyHidden && layoutId !== "floating") {
             const needsAsyncResize = !!(
                 targetRect && curFg && (
                     isMax ||
@@ -524,7 +597,8 @@ export function applyEngineWindowEvents(HilbertEngine) {
                         failsafeTimer = null;
                     }
                     if (revealSigFn && window && window.frameGeometryChanged) {
-                        try { window.frameGeometryChanged.disconnect(revealSigFn); } catch (e) {}
+                        self._removeWindowConn(window, window.frameGeometryChanged, revealSigFn);
+                        revealSigFn = null;
                     }
                     if (self._hiddenSpawnWindows) {
                         self._hiddenSpawnWindows.delete(window);
@@ -546,7 +620,8 @@ export function applyEngineWindowEvents(HilbertEngine) {
                     if (window.frameGeometryChanged && typeof window.frameGeometryChanged.connect === "function") {
                         revealSigFn = () => {
                             if (revealed || self._destroyed || !window) {
-                                try { window.frameGeometryChanged.disconnect(revealSigFn); } catch (e) {}
+                                self._removeWindowConn(window, window.frameGeometryChanged, revealSigFn);
+                                revealSigFn = null;
                                 return;
                             }
                             const fgNow = window.frameGeometry;
@@ -561,7 +636,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
                             } else if (!stillMax && !settleTimer && fgNow && initialFg &&
                                 (Math.abs(fgNow.width - initialFg.width) > 8 || Math.abs(fgNow.height - initialFg.height) > 8 ||
                                  Math.abs(fgNow.x - initialFg.x) > 8 || Math.abs(fgNow.y - initialFg.y) > 8)) {
-                                // App committed a clamped/intermediate size; wait briefly for any second configure commit, then reveal.
                                 settleTimer = self._trackWindowTimer(window, self.kwinSetTimeout(() => {
                                     settleTimer = null;
                                     if (!revealed) revealWindow();
@@ -574,7 +648,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
                         }
                     }
 
-                    // Absolute failsafe: never allow any stubborn app to stay invisible
                     failsafeTimer = this._trackWindowTimer(window, this.kwinSetTimeout(() => {
                         failsafeTimer = null;
                         if (!revealed) revealWindow();
@@ -585,7 +658,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }
         }
 
-        // Fast-path: if geometry already matches synchronously and window is not maximized, skip watchdog overhead completely
+        // Fast-path: geometry already matches synchronously -> skip watchdog overhead completely
         if (layoutId === "floating" || (
             !isMax && curFg && targetRect &&
             Math.abs(curFg.x - targetRect.x) <= 1 &&
@@ -596,7 +669,11 @@ export function applyEngineWindowEvents(HilbertEngine) {
             return;
         }
 
-        // Wayland Startup Geometry Verification & Auto-Fallback Watchdog (Smart Listener + Fast MinSize Detection)
+        // Cancel any previous watchdog for this window before starting a new one (prevents listener buildup)
+        if (typeof window._hilbertCancelWatchdog === "function") {
+            try { window._hilbertCancelWatchdog(); } catch (e) {}
+        }
+
         const self = this;
         let retries = 0;
         const maxRetries = self.configManager.config.general.watchdogMaxRetries || 20;
@@ -610,19 +687,22 @@ export function applyEngineWindowEvents(HilbertEngine) {
 
         const finishWatchdog = () => {
             resolved = true;
+            if (window._hilbertCancelWatchdog === finishWatchdog) {
+                delete window._hilbertCancelWatchdog;
+            }
             if (pollTimer) {
                 self._untrackWindowTimer(window, pollTimer);
                 self.kwinClearTimeout(pollTimer);
                 pollTimer = null;
             }
             if (sigFn && window && window.frameGeometryChanged) {
-                try { window.frameGeometryChanged.disconnect(sigFn); } catch (e) {}
+                self._removeWindowConn(window, window.frameGeometryChanged, sigFn);
             }
             sigFn = null;
         };
+        window._hilbertCancelWatchdog = finishWatchdog;
 
         const applyNudgeIfNeeded = (fg, tr) => {
-            // Avoid fighting terminal character-cell rounding (<= 4px w/h), while keeping x/y pixel-accurate
             if (Math.abs(fg.x - tr.x) > 1 || Math.abs(fg.y - tr.y) > 1 ||
                 Math.abs(fg.width - tr.width) > 4 || Math.abs(fg.height - tr.height) > 4) {
                 window.frameGeometry = GeometryUtils.toQRect(tr.x, tr.y, tr.width, tr.height);
@@ -649,7 +729,7 @@ export function applyEngineWindowEvents(HilbertEngine) {
 
         const checkGeometryAndRetry = () => {
             pollTimer = null;
-            if (resolved || self._destroyed || !window || !window.normalWindow || self.closingWindows.has(window)) {
+            if (resolved || self._destroyed || self.isPaused || !window || !window.normalWindow || self.closingWindows.has(window)) {
                 finishWatchdog();
                 return;
             }
@@ -695,8 +775,6 @@ export function applyEngineWindowEvents(HilbertEngine) {
                 return;
             }
 
-            // Fast Wayland minimum-size refusal detection (~240ms instead of 2000ms + 10 retiles):
-            // If unmaximized geometry is unchanged for 3 consecutive ticks after retiling and exceeds target by >20px, adapt immediately.
             if (!currentlyMax && fg && tr) {
                 if (fg.width === lastStableW && fg.height === lastStableH) {
                     stableTicks++;
@@ -725,11 +803,10 @@ export function applyEngineWindowEvents(HilbertEngine) {
             }
         };
 
-        // Hook into signals for instant zero-latency verification when the app commits its geometry
         try {
             if (window.frameGeometryChanged && typeof window.frameGeometryChanged.connect === "function") {
                 sigFn = () => {
-                    if (resolved || self._destroyed) {
+                    if (resolved || self._destroyed || self.isPaused) {
                         finishWatchdog();
                         return;
                     }
@@ -750,6 +827,5 @@ export function applyEngineWindowEvents(HilbertEngine) {
         } catch (e) {}
 
         pollTimer = this._trackWindowTimer(window, this.kwinSetTimeout(checkGeometryAndRetry, Math.min(80, retryDelayMs)));
-    }
-
+    };
 }

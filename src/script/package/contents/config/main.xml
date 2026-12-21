@@ -41,16 +41,16 @@
 
         <!-- Rules -->
         <entry name="useRegexOverrides" type="Bool"><default>true</default></entry>
-        <entry name="ignoreClasses" type="String"><default>kscreenlocker,sddm,greeter,lockscreen,krunner,yakuake,spectacle,plasmashell,ksmserver,kded5,org.kde.kscreenlocker_greet,org.kde.plasmashell,pavucontrol,org.kde.polkit-kde-authentication-agent-1,org.kde.kdialog,org.kde.hilbert.tray</default></entry>
-        <entry name="ignoreTitles" type="String"><default>Desktop — Plasma,Desktop,Screen Locker,Login Screen,Greeter,Open File,Save File,Authentication</default></entry>
+        <entry name="ignoreClasses" type="String"><default>kscreenlocker,sddm,greeter,lockscreen,krunner,yakuake,spectacle,plasmashell,ksmserver,kded5,org.kde.kscreenlocker_greet,org.kde.plasmashell,kcalc,pavucontrol,org.kde.polkit-kde-authentication-agent-1,org.kde.kdialog,org.kde.hilbert.tray</default></entry>
+        <entry name="ignoreTitles" type="String"><default>Desktop — Plasma,Desktop,Screen Locker,Login Screen,Greeter,Open File,Save File,Preferences,Settings,Authentication</default></entry>
         <!-- Niri Specific -->
         <entry name="niriSizingMode" type="Int"><default>0</default></entry>
         <entry name="niriScrollingMode" type="Int"><default>0</default></entry>
         <entry name="niriEdgeClamping" type="Bool"><default>false</default></entry>
         <entry name="windowSpawnPlacement" type="Int"><default>1</default></entry>
-        <entry name="niriWidthOne" type="Int"><default>100</default></entry>
-        <entry name="niriWidthTwo" type="Int"><default>50</default></entry>
-        <entry name="niriWidthThree" type="Int"><default>40</default></entry>
+        <entry name="niriWidthOne" type="Int"><default>100</default><min>10</min><max>100</max></entry>
+        <entry name="niriWidthTwo" type="Int"><default>50</default><min>10</min><max>100</max></entry>
+        <entry name="niriWidthThree" type="Int"><default>40</default><min>10</min><max>100</max></entry>
 
         <!-- OSD Service -->
         <entry name="osdLogging" type="Bool"><default>true</default></entry>

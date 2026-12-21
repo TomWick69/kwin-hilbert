@@ -54,7 +54,8 @@ export function applyEngineRenderer(HilbertEngine) {
             if (tm) rootTile = tm.rootTile;
         }
 
-        const padding = this.configManager.getGeneralSettings().padding || 8;
+        const gaps = this.configManager.getGapsForLayout(layoutId);
+        const padding = (gaps && typeof gaps.innerHoriz === "number" && isFinite(gaps.innerHoriz)) ? Math.max(0, gaps.innerHoriz) : 0;
         if (rootTile && rootTile.padding !== padding) {
             try { rootTile.padding = padding; } catch (e) {}
         }
@@ -82,5 +83,5 @@ export function applyEngineRenderer(HilbertEngine) {
         } else {
             print(`[Hilbert] WARNING: No valid layout engine found for ${layoutId}`);
         }
-    }
+    };
 }

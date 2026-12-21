@@ -69,6 +69,13 @@
              <item row="0" column="1"><widget class="QSpinBox" name="kcfg_resizeStep"><property name="maximum"><number>500</number></property></widget></item>
              <item row="1" column="0"><widget class="QLabel" name="labelMoveStep"><property name="text"><string>Floating Move Step (px):</string></property></widget></item>
              <item row="1" column="1"><widget class="QSpinBox" name="kcfg_moveStep"><property name="maximum"><number>500</number></property></widget></item>
+             <item row="2" column="0"><widget class="QLabel" name="labelDragAction"><property name="text"><string>Drag &amp; Drop Action:</string></property></widget></item>
+             <item row="2" column="1">
+              <widget class="QComboBox" name="kcfg_dragAction">
+               <item><property name="text"><string>Swap Tiles</string></property></item>
+               <item><property name="text"><string>Untile &amp; Float</string></property></item>
+              </widget>
+             </item>
             </layout>
            </item>
            
@@ -153,11 +160,11 @@
               </widget>
              </item>
              <item row="4" column="0"><widget class="QLabel" name="labelNiriWidth1"><property name="text"><string>1 Window Width (%):</string></property></widget></item>
-             <item row="4" column="1"><widget class="QSpinBox" name="kcfg_niriWidthOne"><property name="maximum"><number>100</number></property></widget></item>
+             <item row="4" column="1"><widget class="QSpinBox" name="kcfg_niriWidthOne"><property name="minimum"><number>10</number></property><property name="maximum"><number>100</number></property></widget></item>
              <item row="5" column="0"><widget class="QLabel" name="labelNiriWidth2"><property name="text"><string>2 Windows Width (%):</string></property></widget></item>
-             <item row="5" column="1"><widget class="QSpinBox" name="kcfg_niriWidthTwo"><property name="maximum"><number>100</number></property></widget></item>
+             <item row="5" column="1"><widget class="QSpinBox" name="kcfg_niriWidthTwo"><property name="minimum"><number>10</number></property><property name="maximum"><number>100</number></property></widget></item>
              <item row="6" column="0"><widget class="QLabel" name="labelNiriWidth3"><property name="text"><string>3+ Windows Width (%):</string></property></widget></item>
-             <item row="6" column="1"><widget class="QSpinBox" name="kcfg_niriWidthThree"><property name="maximum"><number>100</number></property></widget></item>
+             <item row="6" column="1"><widget class="QSpinBox" name="kcfg_niriWidthThree"><property name="minimum"><number>10</number></property><property name="maximum"><number>100</number></property></widget></item>
             </layout>
            </item>
            

@@ -83,13 +83,13 @@ QQC2.ApplicationWindow {
                         PlasmaComponents3.Button {
                             text: "Cycle Layout Engine"
                             icon.name: "view-split-left-right"
-                            onClicked: backend.triggerShortcut("cycle_layout")
+                            onClicked: backend.triggerShortcut("hilbert_cycle_layout")
                         }
                         
                         PlasmaComponents3.Button {
                             text: "Toggle Floating State"
                             icon.name: "window-pop-out"
-                            onClicked: backend.triggerShortcut("toggle_floating")
+                            onClicked: backend.triggerShortcut("hilbert_toggle_floating")
                         }
                         
                         PlasmaComponents3.Button {
@@ -210,6 +210,14 @@ QQC2.ApplicationWindow {
                         RowLayout {
                             PlasmaComponents3.Label { text: "Move Step (px):" }
                             PlasmaComponents3.SpinBox { from: 10; to: 200; stepSize: 10; value: backend.moveStep; onValueChanged: backend.moveStep = value }
+                        }
+                        RowLayout {
+                            PlasmaComponents3.Label { text: "Drag & Drop Action:" }
+                            PlasmaComponents3.ComboBox {
+                                model: ["Swap Tiles", "Untile & Float"]
+                                currentIndex: backend.dragAction
+                                onActivated: backend.dragAction = currentIndex
+                            }
                         }
                         
                         PlasmaComponents3.Label { text: "<h3>Geometry Watchdog</h3>"; textFormat: Text.RichText }
@@ -367,7 +375,16 @@ QQC2.ApplicationWindow {
                         }
                         
                         Kirigami.Separator { Layout.fillWidth: true }
-                        PlasmaComponents3.Label { text: "<h3>Diagnostics</h3>"; textFormat: Text.RichText }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            PlasmaComponents3.Label { text: "<h3>Diagnostics</h3>"; textFormat: Text.RichText }
+                            Item { Layout.fillWidth: true }
+                            PlasmaComponents3.Button {
+                                text: "Refresh Logs"
+                                icon.name: "view-refresh"
+                                onClicked: backend.refreshLogs()
+                            }
+                        }
                         QQC2.TextArea {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 100
@@ -424,17 +441,17 @@ QQC2.ApplicationWindow {
                                 }
                             }
                             RowLayout {
-                                Kirigami.FormData.label: "Geometry Change Effect:"
+                                Kirigami.FormData.label: "Hilbert Smooth Animations:"
                                 PlasmaComponents3.Label {
-                                    text: backend.sysGeometryChange ? "Optimized: Full compatibility" : "Conflicting: 100% will cause issues"
-                                    color: backend.sysGeometryChange ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.negativeTextColor
+                                    text: (backend.sysHilbertAnimations && !backend.sysGeometryChange) ? "Optimized: Full compatibility" : (backend.sysGeometryChange ? "Conflicting: Built-in Geometry Change is enabled" : "Disabled: hilbert_animations not enabled")
+                                    color: (backend.sysHilbertAnimations && !backend.sysGeometryChange) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.negativeTextColor
                                 }
                                 Kirigami.Icon {
                                     source: "help-contextual"
                                     width: 16; height: 16
                                     MouseArea {
                                         anchors.fill: parent; hoverEnabled: true
-                                        PlasmaComponents3.ToolTip.text: "Essential for tiling! If disabled, windows will snap rigidly without smooth transitions when the layout resizes."
+                                        PlasmaComponents3.ToolTip.text: "Hilbert ships its own hilbert_animations effect for zero-flash tiled pop-in and smooth glides. Built-in kwin4_effect_geometry_change should remain disabled to avoid double animations."
                                         PlasmaComponents3.ToolTip.visible: containsMouse
                                     }
                                 }
@@ -442,7 +459,7 @@ QQC2.ApplicationWindow {
                                     icon.name: "tools"
                                     text: "Fix"
                                     display: PlasmaComponents3.AbstractButton.TextBesideIcon
-                                    visible: !backend.sysGeometryChange
+                                    visible: !backend.sysHilbertAnimations || backend.sysGeometryChange
                                     onClicked: backend.fixGeometryChange()
                                 }
                             }

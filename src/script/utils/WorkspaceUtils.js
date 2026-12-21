@@ -4,6 +4,7 @@
 
 export const WorkspaceUtils = {};
 
+WorkspaceUtils.perDesktopIsolation = true;
 WorkspaceUtils._winListMode = 0; // 0=auto, 1=windowList(), 2=windowList, 3=stackingOrder, 4=windows
 
 WorkspaceUtils.resetCache = function() {

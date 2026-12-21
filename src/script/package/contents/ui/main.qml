@@ -3,112 +3,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import QtQuick
-import QtQuick.Controls
-import QtQuick.Window
-import org.kde.plasma.core as PlasmaCore
-import org.kde.plasma.extras as PlasmaExtras
-import org.kde.kirigami as Kirigami
-import org.kde.ksvg as KSvg
+import QtCore
 import org.kde.kwin
 import "../code/engine.js" as HilbertBundle
 
 Item {
     id: scriptRoot
     property var engineInstance: null
+    property bool _xhrFileReadBlocked: false
 
     Connections {
-        target: typeof options !== "undefined" ? options : null
+        target: typeof Options !== "undefined" ? Options : (typeof options !== "undefined" ? options : null)
         ignoreUnknownSignals: true
         function onConfigChanged() {
-            console.warn("[Hilbert QML] options.configChanged emitted. Reloading engine configuration...");
             if (scriptRoot.engineInstance && typeof scriptRoot.engineInstance.reloadConfiguration === "function") {
-                scriptRoot.engineInstance.reloadConfiguration(true);
+                scriptRoot.engineInstance.reloadConfiguration(true, false);
             }
         }
     }
 
     Connections {
-        target: typeof workspace !== "undefined" ? workspace : null
+        target: typeof Workspace !== "undefined" ? Workspace : (typeof workspace !== "undefined" ? workspace : null)
         ignoreUnknownSignals: true
         function onConfigChanged() {
-            console.warn("[Hilbert QML] workspace.configChanged emitted. Reloading engine configuration...");
             if (scriptRoot.engineInstance && typeof scriptRoot.engineInstance.reloadConfiguration === "function") {
-                scriptRoot.engineInstance.reloadConfiguration(true);
+                scriptRoot.engineInstance.reloadConfiguration(true, false);
             }
-        }
-    }
-
-    PlasmaCore.Window {
-        id: osdWindow
-        visible: false
-        flags: Qt.X11BypassWindowManagerHint | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
-        color: "transparent"
-
-        property string messageText: ""
-
-        width: mainItem.implicitWidth
-        height: mainItem.implicitHeight
-
-        mainItem: Item {
-            id: dialogItem
-            implicitWidth: Math.max(240, contentLayout.implicitWidth + (frame.margins ? frame.margins.left + frame.margins.right : 32) + 32)
-            implicitHeight: Math.max(64, contentLayout.implicitHeight + (frame.margins ? frame.margins.top + frame.margins.bottom : 24) + 20)
-
-            KSvg.FrameSvgItem {
-                id: frame
-                anchors.fill: parent
-                imagePath: "dialogs/background"
-
-                Kirigami.Theme.inherit: false
-                Kirigami.Theme.colorSet: Kirigami.Theme.Window
-
-                Row {
-                    id: contentLayout
-                    anchors.centerIn: parent
-                    spacing: Kirigami.Units.largeSpacing
-
-                    Kirigami.Icon {
-                        source: "preferences-system-windows"
-                        width: Kirigami.Units.iconSizes.medium
-                        height: Kirigami.Units.iconSizes.medium
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-
-                    PlasmaExtras.Heading {
-                        level: 3
-                        text: osdWindow.messageText
-                        anchors.verticalCenter: parent.verticalCenter
-                        wrapMode: Text.NoWrap
-                        elide: Text.ElideRight
-                    }
-                }
-
-                Timer {
-                    id: hideTimer
-                    repeat: false
-                    onTriggered: {
-                        osdWindow.visible = false;
-                    }
-                }
-            }
-        }
-
-        function show(text, area, duration) {
-            hideTimer.stop();
-            osdWindow.messageText = text;
-            
-            var targetW = Math.max(240, contentLayout.implicitWidth + (frame.margins ? frame.margins.left + frame.margins.right : 32) + 32);
-            var targetH = Math.max(64, contentLayout.implicitHeight + (frame.margins ? frame.margins.top + frame.margins.bottom : 24) + 20);
-            
-            var screenArea = area || { x: 0, y: 0, width: 1920, height: 1080 };
-            osdWindow.width = targetW;
-            osdWindow.height = targetH;
-            osdWindow.x = Math.round((screenArea.x + screenArea.width / 2) - (targetW / 2));
-            osdWindow.y = Math.round((screenArea.y + screenArea.height / 2) - (targetH / 2));
-            
-            osdWindow.visible = true;
-            hideTimer.interval = duration || 1400;
-            hideTimer.start();
         }
     }
 
@@ -142,7 +62,9 @@ Item {
 
     Component {
         id: shortcutComponent
-        ShortcutHandler {}
+        ShortcutHandler {
+            property var _hilbertCb: null
+        }
     }
 
     function _releaseTimer(timer) {
@@ -185,25 +107,74 @@ Item {
         }
     }
 
+    function readConfigFile(relativePath) {
+        if (scriptRoot._xhrFileReadBlocked || !relativePath) return null;
+        try {
+            var baseUrl = "";
+            if (typeof StandardPaths !== "undefined" && typeof StandardPaths.writableLocation === "function") {
+                baseUrl = String(StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) || "");
+            }
+            if (!baseUrl) {
+                var resolved = String(Qt.resolvedUrl(".") || "");
+                var m = resolved.match(/^(file:\/\/\/(?:home\/[^/]+|root))/);
+                if (m) baseUrl = m[1] + "/.config";
+            }
+            if (!baseUrl) return null;
+            if (baseUrl.charAt(baseUrl.length - 1) === "/") {
+                baseUrl = baseUrl.slice(0, -1);
+            }
+            var fullUrl = baseUrl + "/" + String(relativePath).replace(/^\/+/, "");
+            var xhr = new XMLHttpRequest();
+            xhr.open("GET", fullUrl, false);
+            xhr.send();
+            if ((xhr.status === 200 || xhr.status === 0) && xhr.responseText && xhr.responseText.length > 0) {
+                return xhr.responseText;
+            }
+        } catch (e) {
+            scriptRoot._xhrFileReadBlocked = true;
+        }
+        return null;
+    }
+
     function createShortcut(id, title, sequence, callback) {
         try {
-            if (scriptRoot._shortcutMap[id]) {
-                return scriptRoot._shortcutMap[id];
+            var existing = scriptRoot._shortcutMap[id];
+            if (existing) {
+                try {
+                    if (typeof title === "string" && existing.text !== title) {
+                        existing.text = title;
+                    }
+                    if (typeof sequence === "string" && sequence.length > 0 && existing.sequence !== sequence) {
+                        existing.sequence = sequence;
+                    }
+                    if (existing._hilbertCb && typeof existing.activated === "object" && typeof existing.activated.disconnect === "function") {
+                        try { existing.activated.disconnect(existing._hilbertCb); } catch (de) {}
+                    }
+                    if (typeof callback === "function") {
+                        existing.activated.connect(callback);
+                        existing._hilbertCb = callback;
+                    }
+                } catch (ue) {}
+                return existing;
             }
             var obj = null;
             if (shortcutComponent.status === Component.Ready) {
                 obj = shortcutComponent.createObject(scriptRoot, {
-                    "name": id,
-                    "text": title,
-                    "sequence": sequence
+                    "name": String(id),
+                    "text": String(title),
+                    "sequence": String(sequence || "")
                 });
             }
             if (!obj) {
-                var qmlString = 'import QtQuick 2.15\nimport org.kde.kwin 3.0\nShortcutHandler {\n    name: "' + id + '"\n    text: "' + title + '"\n    sequence: "' + sequence + '"\n}';
-                obj = Qt.createQmlObject(qmlString, scriptRoot, "Shortcut_" + id);
+                var safeId = JSON.stringify(String(id));
+                var safeTitle = JSON.stringify(String(title));
+                var safeSeq = JSON.stringify(String(sequence || ""));
+                var qmlString = "import QtQuick\nimport org.kde.kwin\nShortcutHandler {\n    property var _hilbertCb: null\n    name: " + safeId + "\n    text: " + safeTitle + "\n    sequence: " + safeSeq + "\n}";
+                obj = Qt.createQmlObject(qmlString, scriptRoot, "Shortcut_" + String(id).replace(/[^a-zA-Z0-9_]/g, "_"));
             }
             if (obj && typeof callback === "function") {
                 obj.activated.connect(callback);
+                obj._hilbertCb = callback;
             }
             scriptRoot._shortcutMap[id] = obj;
             return obj;
@@ -211,6 +182,20 @@ Item {
             console.warn("[Hilbert] Failed to create shortcut " + id + ": " + e);
             return null;
         }
+    }
+
+    function unregisterShortcut(id) {
+        try {
+            var existing = scriptRoot._shortcutMap[id];
+            if (!existing) return;
+            delete scriptRoot._shortcutMap[id];
+            try {
+                if (existing._hilbertCb && existing.activated) {
+                    existing.activated.disconnect(existing._hilbertCb);
+                }
+            } catch (e) {}
+            try { existing.destroy(); } catch (e) {}
+        } catch (e) {}
     }
 
     Component.onDestruction: {
@@ -245,24 +230,25 @@ Item {
         console.warn("[Hilbert] QML Declarative entrypoint initialized. Starting Hilbert engine v1...");
         try {
             if (typeof workspace !== "undefined") {
-                workspace._hilbertPopup = osdWindow;
                 workspace._hilbertMakeQRect = function(x, y, w, h) { return Qt.rect(x, y, w, h); };
             }
             if (typeof Workspace !== "undefined") {
-                Workspace._hilbertPopup = osdWindow;
                 Workspace._hilbertMakeQRect = function(x, y, w, h) { return Qt.rect(x, y, w, h); };
             }
         } catch (e) {
-            console.warn("[Hilbert] Error registering popup bridge: " + e);
+            console.warn("[Hilbert] Error registering QRect bridge: " + e);
         }
 
         try {
             if (typeof HilbertBundle !== "undefined" && typeof HilbertBundle.startHilbert === "function") {
                 scriptRoot.engineInstance = HilbertBundle.startHilbert({
-                    "popupDialog": osdWindow,
                     "workspace": (typeof Workspace !== "undefined" ? Workspace : (typeof workspace !== "undefined" ? workspace : null)),
+                    "options": (typeof Options !== "undefined" ? Options : (typeof options !== "undefined" ? options : null)),
                     "kwin": (typeof KWin !== "undefined" ? KWin : null),
                     "registerShortcut": createShortcut,
+                    "unregisterShortcut": unregisterShortcut,
+                    "readConfigFile": readConfigFile,
+                    "qmlHandlesConfigChanged": true,
                     "setTimeout": setTimeout,
                     "clearTimeout": clearTimeout
                 });

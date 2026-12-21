@@ -6,7 +6,7 @@
  * Hilbert Package Loader
  * Loads the modular engine from our source directory.
  */
-import { HilbertEngine } from "../../../src/main.js";
+import { HilbertEngine } from "../../../main.js";
 
 // Initialize Hilbert
 const hilbert = new HilbertEngine();

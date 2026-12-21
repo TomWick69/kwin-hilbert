@@ -11,3 +11,4 @@ venv/
 *.kwinscript
 package/contents/code/main.js
 *~
+issues.txt

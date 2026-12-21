@@ -4,6 +4,7 @@
 
 import sys
 import os
+import json
 import shutil
 import subprocess
 import configparser
@@ -16,14 +17,43 @@ from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 
 QDBUS_BIN = shutil.which("qdbus6") or shutil.which("qdbus-qt6") or "qdbus6"
 
+DEFAULT_IGNORE_CLASSES = (
+    "kscreenlocker,sddm,greeter,lockscreen,krunner,yakuake,spectacle,"
+    "plasmashell,ksmserver,kded5,org.kde.kscreenlocker_greet,org.kde.plasmashell,"
+    "kcalc,pavucontrol,org.kde.polkit-kde-authentication-agent-1,org.kde.kdialog,"
+    "org.kde.hilbert.tray"
+)
+DEFAULT_IGNORE_TITLES = (
+    "Desktop — Plasma,Desktop,Screen Locker,Login Screen,Greeter,"
+    "Open File,Save File,Preferences,Settings,Authentication"
+)
+
+
+def is_hilbert_script_loaded():
+    """Authoritative KWin 6 liveness check via Scripting.isScriptLoaded (never relies on stale kglobalaccel)."""
+    try:
+        res = subprocess.run(
+            [QDBUS_BIN, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.isScriptLoaded", "org.kde.kwin.hilbert"],
+            capture_output=True, text=True, timeout=3
+        )
+        if res.returncode != 0:
+            return None  # Transient D-Bus / KWin unavailability
+        return res.stdout.strip().lower() == "true"
+    except Exception:
+        return None
+
+
 class HilbertBackend(QObject):
     configChanged = pyqtSignal()
     toggleWindow = pyqtSignal()
-    
+
     def __init__(self):
         super().__init__()
         self._kwinrc_path = Path.home() / ".config" / "kwinrc"
         self._kdeglobals_path = Path.home() / ".config" / "kdeglobals"
+        self._hilbert_dir = Path.home() / ".config" / "hilbert"
+        self._rules_json_path = self._hilbert_dir / "rules.json"
+        self._log_file_path = self._hilbert_dir / "hilbert.log"
         self._pending_writes = {}
 
         self.writeFlushTimer = QTimer()
@@ -35,7 +65,7 @@ class HilbertBackend(QObject):
         self.reconfigureTimer.setSingleShot(True)
         self.reconfigureTimer.setInterval(200)
         self.reconfigureTimer.timeout.connect(self._do_reconfigure)
-        
+
         self.sync_from_kwinrc()
 
     def _read_ini(self, path):
@@ -67,13 +97,56 @@ class HilbertBackend(QObject):
         return default
 
     def _get_str(self, section, key, default):
-        if section is None:
+        # Preserve intentionally cleared ("") strings; only fall back to default when key is absent
+        if section is None or key not in section:
             return default
-        val = section.get(key, "").strip()
-        return val if val else default
+        return section.get(key, "").strip()
+
+    def _read_recent_logs(self, max_lines=80):
+        # Fast O(1) tail read from rotating hilbert.log
+        if self._log_file_path.exists():
+            try:
+                size = self._log_file_path.stat().st_size
+                if size > 0:
+                    with open(self._log_file_path, "rb") as f:
+                        read_size = min(size, 24576)
+                        f.seek(size - read_size)
+                        chunk = f.read(read_size).decode("utf-8", errors="replace")
+                    lines = [ln for ln in chunk.splitlines() if ln.strip()]
+                    if lines:
+                        return "\n".join(lines[-max_lines:])
+            except Exception:
+                pass
+        # Fallback: quick journalctl query for Hilbert messages
+        try:
+            res = subprocess.run(
+                ["journalctl", "--user", "-u", "plasma-kwin_wayland", "-n", "120", "--no-pager", "--output=cat"],
+                capture_output=True, text=True, timeout=2
+            )
+            if res.returncode == 0 and res.stdout:
+                hilbert_lines = [ln for ln in res.stdout.splitlines() if "hilbert" in ln.lower()]
+                if hilbert_lines:
+                    return "\n".join(hilbert_lines[-max_lines:])
+        except Exception:
+            pass
+        return ""
+
+    def _sync_rules_json_to_kwinrc(self):
+        """Sync valid ~/.config/hilbert/rules.json into kwinrc externalRulesJson so KWin 6 reads it natively."""
+        if not self._rules_json_path.exists():
+            return
+        try:
+            raw = self._rules_json_path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                compact = json.dumps(parsed, separators=(",", ":"))
+                self.kwriteconfig("externalRulesJson", compact)
+        except Exception:
+            pass
 
     def sync_from_kwinrc(self):
-        # Single direct file parse instead of 48 sequential kreadconfig6 subprocess spawns (>100x faster)
         kwin_cfg = self._read_ini(self._kwinrc_path)
         sec = kwin_cfg["Script-org.kde.kwin.hilbert"] if kwin_cfg.has_section("Script-org.kde.kwin.hilbert") else None
 
@@ -88,7 +161,7 @@ class HilbertBackend(QObject):
         self._customOuterRight = self._get_int(sec, "customOuterRight", 8)
         self._customInnerVert = self._get_int(sec, "customInnerVert", 8)
         self._customInnerHoriz = self._get_int(sec, "customInnerHoriz", 8)
-        
+
         # General
         self._defaultLayout = self._get_int(sec, "defaultLayout", 0)
         self._startFloatingDefault = self._get_bool(sec, "startFloatingDefault", False)
@@ -96,7 +169,7 @@ class HilbertBackend(QObject):
         self._cycleColumns = self._get_bool(sec, "cycleColumns", True)
         self._cycleMaster = self._get_bool(sec, "cycleMaster", True)
         self._cycleFloating = self._get_bool(sec, "cycleFloating", True)
-        
+
         # Animation & Movement
         self._animationDuration = self._get_int(sec, "animationDuration", 0)
         self._morphingLaunchDelay = self._get_int(sec, "morphingLaunchDelay", 0)
@@ -106,34 +179,34 @@ class HilbertBackend(QObject):
         self._watchdogMaxRetries = self._get_int(sec, "watchdogMaxRetries", 20)
         self._watchdogRetryDelayMs = self._get_int(sec, "watchdogRetryDelayMs", 100)
         self._floatingCascadeOffset = self._get_int(sec, "floatingCascadeOffset", 32)
-        
+
         # Niri
         self._niriSizingMode = self._get_int(sec, "niriSizingMode", 0)
         self._niriScrollingMode = self._get_int(sec, "niriScrollingMode", 0)
         self._niriEdgeClamping = self._get_bool(sec, "niriEdgeClamping", False)
-        self._windowSpawnPlacement = self._get_int(sec, "windowSpawnPlacement", 3)
-        self._niriWidthOne = self._get_int(sec, "niriWidthOne", 100)
-        self._niriWidthTwo = self._get_int(sec, "niriWidthTwo", 50)
-        self._niriWidthThree = self._get_int(sec, "niriWidthThree", 40)
-        
+        self._windowSpawnPlacement = self._get_int(sec, "windowSpawnPlacement", 1)
+        self._niriWidthOne = max(10, self._get_int(sec, "niriWidthOne", 100))
+        self._niriWidthTwo = max(10, self._get_int(sec, "niriWidthTwo", 50))
+        self._niriWidthThree = max(10, self._get_int(sec, "niriWidthThree", 40))
+
         # Rules
         self._useRegexOverrides = self._get_bool(sec, "useRegexOverrides", True)
-        self._ignoreClasses = self._get_str(sec, "ignoreClasses", "kscreenlocker,sddm,greeter,lockscreen,krunner,yakuake,spectacle,plasmashell,ksmserver,kded5,org.kde.kscreenlocker_greet,org.kde.plasmashell,pavucontrol,org.kde.polkit-kde-authentication-agent-1,org.kde.kdialog,org.kde.hilbert.tray")
-        self._ignoreTitles = self._get_str(sec, "ignoreTitles", "Desktop — Plasma,Desktop,Screen Locker,Login Screen,Greeter,Open File,Save File,Authentication")
-        
+        self._ignoreClasses = self._get_str(sec, "ignoreClasses", DEFAULT_IGNORE_CLASSES)
+        self._ignoreTitles = self._get_str(sec, "ignoreTitles", DEFAULT_IGNORE_TITLES)
+
         # OSD
         self._osdLogging = self._get_bool(sec, "osdLogging", True)
         self._osdCrashAlerts = self._get_bool(sec, "osdCrashAlerts", True)
         self._osdWatchdog = self._get_bool(sec, "osdWatchdog", True)
         self._osdNotificationStyle = self._get_int(sec, "osdNotificationStyle", 2)
-        
-        # Advanced
+
+        # Advanced & Live Diagnostics
         self._customShortcuts = self._get_str(sec, "customShortcuts", "")
-        self._lastLogSummary = self._get_str(sec, "lastLogSummary", "No logs recorded yet...")
-        
-        # System Scan (reuses already-parsed kwinrc)
+        live_logs = self._read_recent_logs()
+        kcfg_logs = self._get_str(sec, "lastLogSummary", "")
+        self._lastLogSummary = live_logs or kcfg_logs or "No logs recorded yet..."
+
         self.scan_system_settings(kwin_cfg)
-        
         self.configChanged.emit()
 
     def scan_system_settings(self, kwin_cfg=None):
@@ -148,22 +221,29 @@ class HilbertBackend(QObject):
             kwin_cfg = self._read_ini(self._kwinrc_path)
         plugins = kwin_cfg["Plugins"] if kwin_cfg.has_section("Plugins") else None
 
-        def read_plugin(key):
-            if plugins is None:
-                return True
+        def read_plugin(key, default_enabled=True):
+            if plugins is None or key not in plugins:
+                return default_enabled
             val = plugins.get(key, "").strip().lower()
             if val in ("false", "0"):
                 return False
-            return True
+            if val in ("true", "1"):
+                return True
+            return default_enabled
 
-        self._sysGeometryChange = read_plugin("kwin4_effect_geometry_changeEnabled")
-        self._sysMagicLamp = read_plugin("magiclampEnabled")
-        self._sysScale = read_plugin("scaleEnabled")
-        self._sysSquash = read_plugin("squashEnabled")
+        # hilbert_animations replaces built-in kwin4_effect_geometry_change
+        self._sysHilbertAnimations = read_plugin("hilbert_animationsEnabled", default_enabled=False)
+        self._sysGeometryChange = read_plugin("kwin4_effect_geometry_changeEnabled", default_enabled=False)
+        self._sysMagicLamp = read_plugin("magiclampEnabled", default_enabled=False)
+        self._sysScale = read_plugin("scaleEnabled", default_enabled=True)
+        self._sysSquash = read_plugin("squashEnabled", default_enabled=True)
 
     def kwriteconfig(self, key, value):
         val_str = str(value).lower() if isinstance(value, bool) else str(value)
-        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Script-org.kde.kwin.hilbert", "--key", key, val_str], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["kwriteconfig6", "--file", "kwinrc", "--group", "Script-org.kde.kwin.hilbert", "--key", key, val_str],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
 
     def _flush_pending_writes(self):
         if not self._pending_writes:
@@ -173,8 +253,10 @@ class HilbertBackend(QObject):
         for key, value in batch.items():
             self.kwriteconfig(key, value)
 
+    @pyqtSlot()
     def trigger_reload(self):
         self._flush_pending_writes()
+        self._sync_rules_json_to_kwinrc()
         self.reconfigureTimer.start()
 
     def _do_reconfigure(self):
@@ -190,13 +272,13 @@ class HilbertBackend(QObject):
             self.configChanged.emit()
 
     # --- Properties ---
-    
+
     # Gaps
     @pyqtProperty(int, notify=configChanged)
     def gapMode(self): return self._gapMode
     @gapMode.setter
     def gapMode(self, val): self._update_val("gapMode", "_gapMode", val)
-    
+
     @pyqtProperty(int, notify=configChanged)
     def globalPadding(self): return self._globalPadding
     @globalPadding.setter
@@ -277,6 +359,10 @@ class HilbertBackend(QObject):
     def moveStep(self): return self._moveStep
     @moveStep.setter
     def moveStep(self, val): self._update_val("moveStep", "_moveStep", val)
+    @pyqtProperty(int, notify=configChanged)
+    def dragAction(self): return self._dragAction
+    @dragAction.setter
+    def dragAction(self, val): self._update_val("dragAction", "_dragAction", val)
 
     @pyqtProperty(int, notify=configChanged)
     def watchdogMaxRetries(self): return self._watchdogMaxRetries
@@ -293,6 +379,10 @@ class HilbertBackend(QObject):
 
     # Niri
     @pyqtProperty(int, notify=configChanged)
+    def niriSizingMode(self): return self._niriSizingMode
+    @niriSizingMode.setter
+    def niriSizingMode(self, val): self._update_val("niriSizingMode", "_niriSizingMode", val)
+    @pyqtProperty(int, notify=configChanged)
     def niriScrollingMode(self): return self._niriScrollingMode
     @niriScrollingMode.setter
     def niriScrollingMode(self, val): self._update_val("niriScrollingMode", "_niriScrollingMode", val)
@@ -307,15 +397,15 @@ class HilbertBackend(QObject):
     @pyqtProperty(int, notify=configChanged)
     def niriWidthOne(self): return self._niriWidthOne
     @niriWidthOne.setter
-    def niriWidthOne(self, val): self._update_val("niriWidthOne", "_niriWidthOne", val)
+    def niriWidthOne(self, val): self._update_val("niriWidthOne", "_niriWidthOne", max(10, min(100, val)))
     @pyqtProperty(int, notify=configChanged)
     def niriWidthTwo(self): return self._niriWidthTwo
     @niriWidthTwo.setter
-    def niriWidthTwo(self, val): self._update_val("niriWidthTwo", "_niriWidthTwo", val)
+    def niriWidthTwo(self, val): self._update_val("niriWidthTwo", "_niriWidthTwo", max(10, min(100, val)))
     @pyqtProperty(int, notify=configChanged)
     def niriWidthThree(self): return self._niriWidthThree
     @niriWidthThree.setter
-    def niriWidthThree(self, val): self._update_val("niriWidthThree", "_niriWidthThree", val)
+    def niriWidthThree(self, val): self._update_val("niriWidthThree", "_niriWidthThree", max(10, min(100, val)))
 
     # Rules
     @pyqtProperty(bool, notify=configChanged)
@@ -341,23 +431,22 @@ class HilbertBackend(QObject):
     @osdCrashAlerts.setter
     def osdCrashAlerts(self, val): self._update_val("osdCrashAlerts", "_osdCrashAlerts", val)
     @pyqtProperty(bool, notify=configChanged)
-    def osdWatchdog(self):
-        return self._osdWatchdog
-
-    @pyqtProperty(bool, notify=configChanged)
-    def isPaused(self):
-        return getattr(self, '_isPaused', False)
-
-    @isPaused.setter
-    def isPaused(self, value):
-        self._isPaused = value
-        self.configChanged.emit()
+    def osdWatchdog(self): return self._osdWatchdog
     @osdWatchdog.setter
     def osdWatchdog(self, val): self._update_val("osdWatchdog", "_osdWatchdog", val)
     @pyqtProperty(int, notify=configChanged)
     def osdNotificationStyle(self): return self._osdNotificationStyle
     @osdNotificationStyle.setter
     def osdNotificationStyle(self, val): self._update_val("osdNotificationStyle", "_osdNotificationStyle", val)
+
+    @pyqtProperty(bool, notify=configChanged)
+    def isPaused(self):
+        return getattr(self, "_isPaused", False)
+
+    @isPaused.setter
+    def isPaused(self, value):
+        self._isPaused = value
+        self.configChanged.emit()
 
     # Advanced
     @pyqtProperty(str, notify=configChanged)
@@ -367,9 +456,17 @@ class HilbertBackend(QObject):
     @pyqtProperty(str, notify=configChanged)
     def lastLogSummary(self): return self._lastLogSummary
 
+    @pyqtSlot()
+    def refreshLogs(self):
+        live = self._read_recent_logs()
+        self._lastLogSummary = live or "No logs recorded yet..."
+        self.configChanged.emit()
+
     # --- System Diagnostics Properties ---
     @pyqtProperty(float, notify=configChanged)
     def sysAnimDuration(self): return self._sysAnimDuration
+    @pyqtProperty(bool, notify=configChanged)
+    def sysHilbertAnimations(self): return self._sysHilbertAnimations
     @pyqtProperty(bool, notify=configChanged)
     def sysGeometryChange(self): return self._sysGeometryChange
     @pyqtProperty(bool, notify=configChanged)
@@ -387,51 +484,62 @@ class HilbertBackend(QObject):
     @pyqtSlot()
     def applyOptimizedSystemSettings(self):
         subprocess.run(["kwriteconfig6", "--file", "kdeglobals", "--group", "KDE", "--key", "AnimationDurationFactor", "0.5"])
-        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "kwin4_effect_geometry_changeEnabled", "true"])
+        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "kwin4_effect_geometry_changeEnabled", "false"])
+        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "hilbert_animationsEnabled", "true"])
         subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "magiclampEnabled", "false"])
         subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "scaleEnabled", "false"])
         subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "squashEnabled", "false"])
-        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"])
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "kwin4_effect_geometry_change"], capture_output=True)
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.loadEffect", "hilbert_animations"], capture_output=True)
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"], capture_output=True)
         self.rescanSystemSettings()
 
     @pyqtSlot()
     def fixGlobalAnimationSpeed(self):
         subprocess.run(["kwriteconfig6", "--file", "kdeglobals", "--group", "KDE", "--key", "AnimationDurationFactor", "0.5"])
-        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"])
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"], capture_output=True)
         self.rescanSystemSettings()
 
     @pyqtSlot()
     def fixGeometryChange(self):
-        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "kwin4_effect_geometry_changeEnabled", "true"])
-        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"])
+        # Disable conflicting built-in geometry_change and enable Hilbert's dedicated hilbert_animations effect
+        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "kwin4_effect_geometry_changeEnabled", "false"])
+        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "hilbert_animationsEnabled", "true"])
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "kwin4_effect_geometry_change"], capture_output=True)
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.loadEffect", "hilbert_animations"], capture_output=True)
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"], capture_output=True)
         self.rescanSystemSettings()
 
     @pyqtSlot()
     def fixMagicLamp(self):
         subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "magiclampEnabled", "false"])
-        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"])
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"], capture_output=True)
         self.rescanSystemSettings()
 
     @pyqtSlot()
     def fixScaleSquash(self):
         subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "scaleEnabled", "false"])
         subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", "squashEnabled", "false"])
-        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"])
+        subprocess.run([QDBUS_BIN, "org.kde.KWin", "/KWin", "reconfigure"], capture_output=True)
         self.rescanSystemSettings()
 
     @pyqtSlot()
     def pingOSD(self):
-        # Ping the Plasma OSD directly as a test
-        subprocess.Popen([QDBUS_BIN, "org.kde.plasmashell", "/org/kde/osdService", "org.kde.osdService.showText", "preferences-system-windows", "Oi Mate"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            [QDBUS_BIN, "org.kde.plasmashell", "/org/kde/osdService", "org.kde.osdService.showText", "preferences-system-windows", "Hilbert OSD Active"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
 
     @pyqtSlot()
     def toggle_pause(self):
-
         self.triggerShortcut("hilbert_toggle_pause")
 
     @pyqtSlot(str)
     def triggerShortcut(self, shortcut_name):
-        subprocess.Popen([QDBUS_BIN, "org.kde.kglobalaccel", "/component/kwin", "invokeShortcut", shortcut_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            [QDBUS_BIN, "org.kde.kglobalaccel", "/component/kwin", "invokeShortcut", shortcut_name],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
 
 
 class HilbertTrayApp:
@@ -439,38 +547,38 @@ class HilbertTrayApp:
         self.app = QApplication(sys.argv)
         self.app.setDesktopFileName("org.kde.hilbert.tray")
         self.app.setQuitOnLastWindowClosed(False)
-        
+
         self.backend = HilbertBackend()
-        
+
         self.engine = QQmlApplicationEngine()
         self.engine.rootContext().setContextProperty("backend", self.backend)
-        
+
         qml_file = os.path.join(os.path.dirname(__file__), "SettingsWindow.qml")
         self.engine.load(qml_file)
-        
+
         if not self.engine.rootObjects():
             print("Failed to load QML layout!")
             sys.exit(-1)
-            
+
         self.window = self.engine.rootObjects()[0]
-        
+
         self.tray_icon = QSystemTrayIcon()
         self.tray_icon.setIcon(QIcon.fromTheme("preferences-desktop-display"))
         self.tray_icon.setToolTip("Hilbert Control Center")
-        
+
         self.menu = QMenu()
         self.action_show = QAction("Open Settings")
         self.action_show.triggered.connect(self.toggle_window)
         self.menu.addAction(self.action_show)
-        
+
         self.action_quit = QAction("Quit Hilbert Tray")
         self.action_quit.triggered.connect(self.app.quit)
         self.menu.addAction(self.action_quit)
-        
+
         self.tray_icon.setContextMenu(self.menu)
         self.tray_icon.activated.connect(self.on_tray_activated)
         self.tray_icon.show()
-        # Liveness Watchdog (non-blocking background thread check every 15s)
+
         self.missed_pings = 0
         self.app.aboutToQuit.connect(self.backend._flush_pending_writes)
         self.liveness_timer = QTimer()
@@ -479,21 +587,20 @@ class HilbertTrayApp:
 
     def check_liveness(self):
         def _probe():
-            try:
-                res = subprocess.run([QDBUS_BIN, "org.kde.kglobalaccel", "/component/kwin", "shortcutNames"], capture_output=True, text=True)
-                if "hilbert_reload_config" not in res.stdout:
-                    self.missed_pings += 1
-                    if self.missed_pings >= 2:  # 30 seconds
-                        print("[Hilbert Tray] Hilbert not running. Auto-terminating to save memory.")
-                        subprocess.Popen(["notify-send", "Hilbert Daemons Offline", "Hilbert not running, terminating tray...", "-i", "dialog-error", "-u", "critical"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                        QTimer.singleShot(0, self.app.quit)
-                else:
-                    self.missed_pings = 0
-            except Exception:
-                pass
+            loaded = is_hilbert_script_loaded()
+            if loaded is False:
+                self.missed_pings += 1
+                if self.missed_pings >= 2:  # 30 seconds confirmed unloaded
+                    print("[Hilbert Tray] Hilbert script not loaded. Auto-terminating to save memory.")
+                    subprocess.Popen(
+                        ["notify-send", "Hilbert Daemons Offline", "Hilbert not running, terminating tray...", "-i", "dialog-error", "-u", "critical"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
+                    QTimer.singleShot(0, self.app.quit)
+            elif loaded is True:
+                self.missed_pings = 0
         threading.Thread(target=_probe, daemon=True).start()
 
-        
     def toggle_window(self):
         if self.window.property("visible"):
             self.window.setProperty("visible", False)
@@ -508,6 +615,7 @@ class HilbertTrayApp:
 
     def run(self):
         sys.exit(self.app.exec())
+
 
 if __name__ == "__main__":
     tray = HilbertTrayApp()

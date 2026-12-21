@@ -7,19 +7,16 @@
  * Hilbert Smooth Tiling Animations (KWin 6 Scripted Effect)
  *
  * Coordinates with Hilbert's instant zero-flash Wayland spawn tiling:
- * 1. If Hilbert hides a newly opened window (opacity == 0) while waiting for its
- *    initial asynchronous Wayland xdg_toplevel.configure to commit its tiled size,
- *    this effect grabs WindowAddedGrabRole (preventing a premature full-screen
- *    scale-in flash) and suppresses geometry morphing from the pre-tile geometry.
- * 2. The exact instant Hilbert restores the window's opacity at its final tiled
- *    slot, this effect plays a crisp Hyprland-style pop-in (Scale + Opacity) right
- *    inside the target tile.
- * 3. Simultaneously, all existing tiled windows smoothly glide/resize into place
- *    using a snappy OutExpo curve with automatic re-entrancy cancellation.
+ * 1. Grabs WindowAddedGrabRole while a newly opened window awaits its initial
+ *    async Wayland tiled configure, preventing full-screen spawn flashes.
+ * 2. Plays a crisp Hyprland-style pop-in (Scale + Opacity) right inside the
+ *    target tile once Hilbert restores opacity.
+ * 3. Smoothly glides existing tiled windows into place using OutExpo with
+ *    accurate animation tracking and leak-free per-window teardown.
  */
 class HilbertAnimationsEffect {
     constructor() {
-        this.userResizing = false;
+        this._resizingWindows = new Set();
         this.configVersion = 0;
         this.excludedWindowClassSet = new Set();
 
@@ -53,7 +50,7 @@ class HilbertAnimationsEffect {
         this.popInScale = effect.readConfig("PopInScale", 0.89);
         const rawExcluded = effect.readConfig(
             "ExcludedWindowClasses",
-            "krunner,yakuake,plasmashell,org.kde.plasmashell,spectacle,org.kde.spectacle,wallswitch,com.ritvik.wallswitch"
+            "krunner,yakuake,plasmashell,org.kde.plasmashell,spectacle,org.kde.spectacle,org.kde.hilbert.tray,kscreenlocker,org.kde.kscreenlocker_greet,sddm,sddm-greeter,sddm-greeter-qt6,polkit,org.kde.polkit-kde-authentication-agent-1,org.kde.kdialog"
         );
         const items = String(rawExcluded).split(",");
         const set = new Set();
@@ -93,6 +90,30 @@ class HilbertAnimationsEffect {
         return excluded;
     }
 
+    _registerAnimIds(data, animHandle) {
+        if (!animHandle) return;
+        if (Array.isArray(animHandle)) {
+            for (let i = 0; i < animHandle.length; i++) {
+                data.activeIds.add(animHandle[i]);
+            }
+        } else {
+            data.activeIds.add(animHandle);
+        }
+    }
+
+    _cancelAnimHandle(data, animHandle) {
+        if (!animHandle) return;
+        // Remove tracked IDs BEFORE cancel() so any synchronous or async animationEnded callback is idempotent (no double-decrement)
+        if (Array.isArray(animHandle)) {
+            for (let i = 0; i < animHandle.length; i++) {
+                data.activeIds.delete(animHandle[i]);
+            }
+        } else {
+            data.activeIds.delete(animHandle);
+        }
+        cancel(animHandle);
+    }
+
     onWindowAdded(window) {
         this.manage(window, false);
     }
@@ -110,7 +131,7 @@ class HilbertAnimationsEffect {
                 geomAnim: null,
                 popInAnim: null,
                 maximizedStateAboutToChange: false,
-                activeAnimCount: 0,
+                activeIds: new Set(),
                 excluded: false,
                 excludedVersion: -1,
             };
@@ -128,8 +149,6 @@ class HilbertAnimationsEffect {
         if (!isInitialScan) {
             data.createdTime = Date.now();
             data.excludedVersion = -1;
-            // Hilbert synchronously sets opacity = 0 in workspace.windowAdded (which runs BEFORE effects.windowAdded)
-            // whenever a newly opened tiled window needs an asynchronous Wayland resize before appearing.
             if (
                 window.opacity < 0.01 &&
                 window.managed &&
@@ -150,8 +169,6 @@ class HilbertAnimationsEffect {
         if (effect.grab(window, Effect.WindowAddedGrabRole)) {
             data.grabbedAdd = true;
         }
-        // Hold window offscreen at scale 0 + opacity 0 WITHOUT WindowForceBlurRole so blur effects
-        // like better_blur_dx never flash a full-screen frosted-glass sheet during the ~20ms Wayland configure!
         this.cancelHideHold(window);
         this.cleanupForcedRoles(window);
         data.hideAnim = set({
@@ -159,21 +176,9 @@ class HilbertAnimationsEffect {
             duration: 1,
             keepAlive: false,
             animations: [
-                {
-                    type: Effect.Scale,
-                    to: 0.0,
-                },
-                {
-                    type: Effect.Translation,
-                    to: {
-                        value1: 100000,
-                        value2: 100000,
-                    },
-                },
-                {
-                    type: Effect.Opacity,
-                    to: 0.0,
-                },
+                { type: Effect.Scale, to: 0.0 },
+                { type: Effect.Translation, to: { value1: 100000, value2: 100000 } },
+                { type: Effect.Opacity, to: 0.0 },
             ],
         });
         if (data.hideAnim) {
@@ -205,12 +210,23 @@ class HilbertAnimationsEffect {
         }
     }
 
-    onAnimationEnded(window) {
+    onAnimationEnded(window, animationId) {
         if (!window || !window.hilbertAnimData) return;
         const data = window.hilbertAnimData;
         if (data.pendingReveal) return;
-        data.activeAnimCount = Math.max(0, data.activeAnimCount - 1);
-        if (data.activeAnimCount === 0) {
+
+        if (typeof animationId !== "undefined" && animationId !== null) {
+            // Exact ID tracking: cancelled handles are already removed from activeIds, preventing double-decrement
+            if (!data.activeIds.delete(animationId)) {
+                return;
+            }
+        } else if (data.activeIds.size > 0) {
+            // Fallback when KWin build omits animationId: remove one tracked entry safely
+            const iter = data.activeIds.values().next();
+            if (!iter.done) data.activeIds.delete(iter.value);
+        }
+
+        if (data.activeIds.size === 0) {
             data.geomAnim = null;
             data.popInAnim = null;
             this.cleanupForcedRoles(window);
@@ -219,20 +235,24 @@ class HilbertAnimationsEffect {
     }
 
     onWindowClosed(window) {
-        if (!window || !window.hilbertAnimData) return;
+        if (!window) return;
+        // Always release per-window resize tracking so closing a window mid-drag never breaks animations globally
+        this._resizingWindows.delete(window);
+
+        if (!window.hilbertAnimData) return;
         const data = window.hilbertAnimData;
-        data.pendingReveal = true; // Prevent cancelled hideAnim callbacks from mutating state during teardown
+        data.pendingReveal = true;
         this.cancelHideHold(window);
         data.pendingReveal = false;
         if (data.popInAnim) {
-            cancel(data.popInAnim);
+            this._cancelAnimHandle(data, data.popInAnim);
             data.popInAnim = null;
         }
         if (data.geomAnim) {
-            cancel(data.geomAnim);
+            this._cancelAnimHandle(data, data.geomAnim);
             data.geomAnim = null;
         }
-        data.activeAnimCount = 0;
+        data.activeIds.clear();
         this.cleanupForcedRoles(window);
         this.releaseAddGrab(window);
     }
@@ -242,10 +262,11 @@ class HilbertAnimationsEffect {
         if (role === Effect.WindowAddedGrabRole) {
             const data = window.hilbertAnimData;
             if (!data.grabbedAdd && data.popInAnim && effect.isGrabbed(window, role)) {
-                cancel(data.popInAnim);
+                this._cancelAnimHandle(data, data.popInAnim);
                 data.popInAnim = null;
-                data.activeAnimCount = 0;
-                this.cleanupForcedRoles(window);
+                if (data.activeIds.size === 0) {
+                    this.cleanupForcedRoles(window);
+                }
             }
         }
     }
@@ -255,10 +276,6 @@ class HilbertAnimationsEffect {
         const data = window.hilbertAnimData;
         const opacity = window.opacity;
 
-        // On KWin 6 Wayland, effects.windowAdded normally fires right before a script's workspace.windowAdded
-        // (same event loop turn, before the first composited frame). Detect Hilbert synchronously hiding the
-        // window to await its initial async Wayland tile configure, and grab WindowAddedGrabRole immediately so
-        // the Scale effect cancels its premature full-screen animation before frame 1.
         if (!data.pendingReveal) {
             if (opacity < 0.01) {
                 const ageMs = Date.now() - data.createdTime;
@@ -278,16 +295,13 @@ class HilbertAnimationsEffect {
 
         if (opacity <= 0.01) return;
 
-        // Hilbert just restored opacity after the window committed its tiled geometry.
-        // Cancel hideAnim WHILE pendingReveal is still true so any synchronous animationEnded callback is ignored.
         this.cancelHideHold(window);
         data.pendingReveal = false;
         data.suppressGeomUntil = Date.now() + 50;
 
         if (data.geomAnim) {
-            cancel(data.geomAnim);
+            this._cancelAnimHandle(data, data.geomAnim);
             data.geomAnim = null;
-            data.activeAnimCount = 0;
         }
 
         if (
@@ -319,12 +333,12 @@ class HilbertAnimationsEffect {
             },
         ];
 
-        data.activeAnimCount += animations.length;
         data.popInAnim = animate({
             window: window,
             duration: this.popInDuration,
             animations: animations,
         });
+        this._registerAnimIds(data, data.popInAnim);
     }
 
     onWindowFrameGeometryChanged(window, oldGeometry) {
@@ -334,7 +348,6 @@ class HilbertAnimationsEffect {
         const maximizationChange = data.maximizedStateAboutToChange;
         data.maximizedStateAboutToChange = false;
 
-        // Fast JS-only guards before crossing C++ property getters
         if (data.pendingReveal) return;
         const now = Date.now();
         if (now < data.suppressGeomUntil) return;
@@ -343,7 +356,6 @@ class HilbertAnimationsEffect {
         if (windowAgeMs < 0) {
             data.createdTime = now;
         } else if (windowAgeMs < 20) {
-            // Synchronous initial placement — never animate from pre-placement rect
             return;
         }
 
@@ -362,7 +374,7 @@ class HilbertAnimationsEffect {
             return;
         }
 
-        const isUserMoveResize = window.move || window.resize || this.userResizing;
+        const isUserMoveResize = window.move || window.resize || this._resizingWindows.size > 0;
         if (isUserMoveResize && !maximizationChange) {
             return;
         }
@@ -388,7 +400,6 @@ class HilbertAnimationsEffect {
         const widthDelta = newGeometry.width - oldGeometry.width;
         const heightDelta = newGeometry.height - oldGeometry.height;
 
-        // Skip imperceptible micro-nudges (e.g. terminal grid cell rounding)
         if (
             Math.abs(xDelta) <= 2 &&
             Math.abs(yDelta) <= 2 &&
@@ -402,9 +413,8 @@ class HilbertAnimationsEffect {
         const heightRatio = oldGeometry.height / newGeometry.height;
 
         if (data.geomAnim) {
-            cancel(data.geomAnim);
+            this._cancelAnimHandle(data, data.geomAnim);
             data.geomAnim = null;
-            data.activeAnimCount = Math.max(0, data.activeAnimCount - 2);
         }
 
         const animations = [
@@ -414,25 +424,15 @@ class HilbertAnimationsEffect {
                     value1: -xDelta - widthDelta / 2,
                     value2: -yDelta - heightDelta / 2,
                 },
-                to: {
-                    value1: 0,
-                    value2: 0,
-                },
+                to: { value1: 0, value2: 0 },
             },
             {
                 type: Effect.Scale,
-                from: {
-                    value1: widthRatio,
-                    value2: heightRatio,
-                },
-                to: {
-                    value1: 1,
-                    value2: 1,
-                },
+                from: { value1: widthRatio, value2: heightRatio },
+                to: { value1: 1, value2: 1 },
             },
         ];
 
-        data.activeAnimCount += animations.length;
         window.setData(Effect.WindowForceBlurRole, true);
 
         data.geomAnim = animate({
@@ -441,6 +441,7 @@ class HilbertAnimationsEffect {
             curve: QEasingCurve.OutExpo,
             animations: animations,
         });
+        this._registerAnimIds(data, data.geomAnim);
     }
 
     onWindowMaximizedStateAboutToChange(window, horizontal, vertical) {
@@ -450,11 +451,11 @@ class HilbertAnimationsEffect {
     }
 
     onWindowStartUserMovedResized(window) {
-        this.userResizing = true;
+        if (window) this._resizingWindows.add(window);
     }
 
     onWindowFinishUserMovedResized(window) {
-        this.userResizing = false;
+        if (window) this._resizingWindows.delete(window);
     }
 }
 
