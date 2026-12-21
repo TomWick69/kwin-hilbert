@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Exec=bash -c "mkdir -p ~/.config/hilbert && /usr/bin/python3 $HOME/kwin-hilbert/src/tray/hilbert_gui.py >> ~/.config/hilbert/hilbert-tray.log 2>&1"
+Hidden=false
+NoDisplay=false
+Terminal=false
+X-GNOME-Autostart-enabled=true
+Name=Hilbert Tray Applet
+Comment=KWin Tiling Layout and Gaps Controller
+Icon=preferences-system-windows

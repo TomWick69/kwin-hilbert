@@ -1,0 +1,25 @@
+{
+    "KPackageStructure": "KWin/Effect",
+    "KPlugin": {
+        "Name": "Hilbert Smooth Tiling Animations",
+        "Description": "Hyprland-style smooth geometry transitions and zero-flash tiled window pop-in for Hilbert (originally based on kwin-direktor)",
+        "Category": "Appearance",
+        "Authors": [
+            {
+                "Name": "Hilbert Contributors"
+            },
+            {
+                "Name": "Alex-Bini & kwin-direktor Contributors (original upstream base)"
+            }
+        ],
+        "Id": "hilbert_animations",
+        "License": "GPLv3",
+        "Version": "1.0",
+        "EnabledByDefault": false,
+        "ServiceTypes": ["KWin/Effect"]
+    },
+    "X-KDE-Ordering": "50",
+    "X-KDE-PluginKeyword": "hilbert_animations",
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}

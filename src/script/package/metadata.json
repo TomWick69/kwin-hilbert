@@ -1,0 +1,27 @@
+{
+    "KPlugin": {
+        "Name": "Hilbert Tiling Manager",
+        "Description": "High-performance Wayland-First Tiling Manager for KDE Plasma 6 (forked from and inspired by kwin-direktor)",
+        "Icon": "preferences-system-windows-script-test",
+        "Authors": [
+            {
+                "Name": "Hilbert Contributors"
+            },
+            {
+                "Name": "Alex-Bini & kwin-direktor Contributors (original upstream base)"
+            }
+        ],
+        "Id": "org.kde.kwin.hilbert",
+        "Version": "1.0.0",
+        "License": "GPL-3.0+",
+        "Website": "https://github.com/TomWick69/kwin-hilbert",
+        "ServiceTypes": [
+            "KWin/Script"
+        ]
+    },
+    "X-Plasma-API": "declarativescript",
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-MainScript": "ui/main.qml",
+    "X-KDE-ConfigModule": "kwin/effects/configs/kcm_kwin4_genericscripted",
+    "KPackageStructure": "KWin/Script"
+}

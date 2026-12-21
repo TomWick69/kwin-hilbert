@@ -1,0 +1,54 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*' # Push events to matching v*, i.e. v1.0, v20.15.10
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish to GitHub Releases
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build PyInstaller Binaries & KWin Script
+        run: |
+          chmod +x package.sh
+          ./package.sh --export
+          
+          # Install PyInstaller & PyQt6
+          sudo apt-get update
+          sudo apt-get install -y python3-pip python3-pyqt6
+          pip3 install --user pyinstaller PyQt6
+          
+          export PATH="$HOME/.local/bin:$PATH"
+          
+          # Compile Binaries
+          pyinstaller --onefile --windowed --name hilbert-tray.elf src/tray/hilbert_gui.py
+          pyinstaller --onefile --windowed --name hilbert-osd.elf src/osd/hilbert-osd
+          
+          # Create the Universal Release ZIP
+          mkdir -p release_assets
+          cp hilbert.kwinscript release_assets/
+          cp -r src/effect/hilbert_animations release_assets/
+          cp dist/hilbert-tray.elf release_assets/
+          cp dist/hilbert-osd.elf release_assets/
+          cp install.sh release_assets/
+          chmod +x release_assets/install.sh
+          cp README.md release_assets/
+          cp LICENSE.md release_assets/ || true
+          
+          cd release_assets && zip -r Hilbert_Companion_Apps_Linux_x86_64.zip ./*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true
+          draft: true # Keep as draft so the author can polish it before publishing
