@@ -315,19 +315,21 @@ GeometryUtils._getPseudoSize = function(window, tile) {
     };
 };
 
+/** A length between an app's minimum (ignored if it does not fit into `limit`) and maximum (0 = none). */
+GeometryUtils._limitLength = function(length, minimum, maximum, limit) {
+    let result = length;
+    if (minimum > result && minimum <= limit) result = minimum;
+    if (maximum > 0 && maximum < result) result = maximum;
+    return Math.max(20, result);
+};
+
 /** The wanted size, as far as the app's limits allow. */
 GeometryUtils._getAllowedSize = function(window, wanted, screen) {
-    const min = window.minSize || { width: 0, height: 0 };
-    const max = window.maxSize || { width: 0, height: 0 };
-    const fit = (size, minimum, maximum, limit) => {
-        let result = size;
-        if (minimum > result && minimum <= limit) result = minimum;
-        if (maximum > 0 && maximum < result) result = maximum;
-        return Math.max(20, result);
-    };
+    const min = window.minSize;
+    const max = window.maxSize;
     return {
-        width: fit(wanted.width, min.width, max.width, screen.width),
-        height: fit(wanted.height, min.height, max.height, screen.height)
+        width: GeometryUtils._limitLength(wanted.width, min ? min.width : 0, max ? max.width : 0, screen.width),
+        height: GeometryUtils._limitLength(wanted.height, min ? min.height : 0, max ? max.height : 0, screen.height)
     };
 };
 
@@ -376,6 +378,7 @@ GeometryUtils.assignWindowRect = function(window, rect, output) {
     const targetChanged = !last || !GeometryUtils.isNear(last, target, 0, 0);
     if (targetChanged) window._hilbertTargetSeq = (window._hilbertTargetSeq || 0) + 1;
     window._hilbertLastTargetRect = target;
+    window._hilbertTargetOutput = output.name;
     window._hilbertCellRect = {
         x: Math.round(rect.x), y: Math.round(rect.y),
         width: Math.max(20, Math.round(rect.width)), height: Math.max(20, Math.round(rect.height))

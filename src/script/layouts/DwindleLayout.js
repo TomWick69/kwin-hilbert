@@ -12,16 +12,16 @@
  * - O(N) bottom-up subtree min-size propagation with zero per-node allocations
  * - Overflow-aware leaf splitting so deep spirals (11-50+ windows) never collapse
  * - Mouse resizing moves exactly the border that was dragged
- * - A new window splits the focused one and spirals inwards clockwise, like Hyprland:
- *   right, below, left, above, and again. "New Window Placement" only applies to Columns.
+ * - A new window splits the focused one and goes to its right, or below it if the tile is taller
+ *   than wide. Older windows never change sides. "New Window Placement" only applies to Columns.
  */
 
 import { LayoutEngine } from "../core/LayoutEngine.js";
 import { WorkspaceUtils } from "../utils/WorkspaceUtils.js";
 import { GeometryUtils } from "../utils/GeometryUtils.js";
 
-// Clockwise, the order in which new windows spiral inwards
-const SPIRAL = ["right", "below", "left", "above"];
+// A tile is not split into parts smaller than this, unless there is no larger tile left
+const MIN_SPLIT_SIZE = 100;
 
 class DwindleNode {
     constructor(window = null) {
@@ -33,7 +33,6 @@ class DwindleNode {
         this.stacked = false; // Direction used by the last pass; differs from splitTop only when min sizes force it
         this.splitRatio = 1.0; // 1.0 = 50/50 split ratio
         this.visible = true; // false while every window below this node is away
-        this.arrival = null; // Side of its split this leaf was created on (see SPIRAL), null for the first window
         this.box = { x: 0, y: 0, width: 0, height: 0 };
         // Cached bottom-up min-sizes (mutated in-place to avoid heap allocations per recalc)
         this._minW = 40;
@@ -55,6 +54,7 @@ export class DwindleLayout extends LayoutEngine {
     constructor() {
         super("dwindle", "Dwindle (Hyprland)");
         this.trees = new Map(); // surfaceId -> root DwindleNode
+        this.lastPromotion = null; // { window, partner } of the last promotion, to undo it
     }
 
     getSurfaceMaps() {
@@ -111,8 +111,8 @@ export class DwindleLayout extends LayoutEngine {
     // --- Insertion ---
 
     /**
-     * Picks the leaf a new window splits: the focused window's. Several windows that arrive in one pass
-     * (at startup or on a layout switch) each split the one before, as if each had taken the focus.
+     * Picks the leaf a new window splits: the window that had the focus when it opened. Several windows that
+     * arrive in one pass (at startup or on a layout switch) each split the one before, as if it had the focus.
      * @param {KWin.Window|null} previous Window inserted just before in the same pass
      * @returns {DwindleNode}
      */
@@ -121,11 +121,9 @@ export class DwindleLayout extends LayoutEngine {
             const leaf = candidate && candidate !== window ? this._findLeaf(root, candidate) : null;
             return leaf && leaf.visible ? leaf : null;
         };
-        let leaf = visibleLeaf(previous);
-        // A launcher often has the focus while an app opens, so fall back to the windows that had it before
-        const registry = this.engine.registry;
-        const candidates = [workspace.activeWindow, registry.lastActiveWindow, registry.previousActiveWindow];
-        for (let i = 0; i < candidates.length && !leaf; i++) leaf = visibleLeaf(candidates[i]);
+        let leaf = visibleLeaf(window._hilbertOpenedFrom) || visibleLeaf(previous);
+        window._hilbertOpenedFrom = null; // Only matters the first time
+        if (!leaf) leaf = visibleLeaf(this.engine.registry.findLastFocused((candidate) => !!visibleLeaf(candidate)));
         return leaf || this._findNewestLeaf(root);
     }
 
@@ -149,33 +147,6 @@ export class DwindleLayout extends LayoutEngine {
         return best;
     }
 
-    /**
-     * Side of a leaf where the new window goes. The split follows the shape of the tile (side by side
-     * if it is wider than tall), and the side continues the spiral clockwise from where the leaf itself
-     * was created. On a landscape monitor this gives right, below, left, above, and again.
-     * A leaf that is not on that side any more (the first window, or one that was split since) has
-     * no direction: new windows go right of or below it.
-     */
-    _chooseDirection(leaf, stacked) {
-        const arrival = this._getArrival(leaf);
-        if (!arrival) return stacked ? "below" : "right";
-        const start = SPIRAL.indexOf(arrival);
-        for (let step = 1; step <= SPIRAL.length; step++) {
-            const direction = SPIRAL[(start + step) % SPIRAL.length];
-            if ((direction === "below" || direction === "above") === stacked) return direction;
-        }
-        return stacked ? "below" : "right";
-    }
-
-    /** The side a leaf was created on, if it is still there in its split. Closing its newer sibling puts it back. */
-    _getArrival(leaf) {
-        const parent = leaf.parent;
-        if (!leaf.arrival || !parent) return null;
-        const after = parent.children[1] === leaf;
-        const side = parent.splitTop ? (after ? "below" : "above") : (after ? "right" : "left");
-        return side === leaf.arrival ? side : null;
-    }
-
     _insertWindow(root, window, leaf, area, gaps) {
         const newNode = new DwindleNode(window);
         if (!root) {
@@ -183,8 +154,8 @@ export class DwindleLayout extends LayoutEngine {
             return newNode;
         }
 
-        const softFloorW = Math.min(150, Math.max(40, Math.floor(area.width / 6)));
-        const softFloorH = Math.min(150, Math.max(40, Math.floor(area.height / 6)));
+        const softFloorW = Math.min(MIN_SPLIT_SIZE, Math.max(40, Math.floor(area.width / 6)));
+        const softFloorH = Math.min(MIN_SPLIT_SIZE, Math.max(40, Math.floor(area.height / 6)));
         const minWidth = (win) => Math.max(softFloorW, GeometryUtils.getMinWidth(win, area.width));
         const minHeight = (win) => Math.max(softFloorH, GeometryUtils.getMinHeight(win, area.height));
         const newMinW = minWidth(window);
@@ -209,12 +180,10 @@ export class DwindleLayout extends LayoutEngine {
         }
 
         // Split direction: whichever fits the minimum sizes, else across the longer side of the tile.
-        // Choose the side before replacing `leaf` in its parent, because _getArrival inspects parent.children.
         const box = leaf.box;
         const beside = fitsBeside(leaf);
         const below = fitsBelow(leaf);
         const splitTop = (beside !== below) ? below : box.height > box.width;
-        const direction = this._chooseDirection(leaf, splitTop);
 
         const split = new DwindleNode();
         const parent = leaf.parent;
@@ -224,8 +193,7 @@ export class DwindleLayout extends LayoutEngine {
         if (parent) parent.children[parent.children[0] === leaf ? 0 : 1] = split;
         else root = split;
 
-        newNode.arrival = direction;
-        split.children = (direction === "left" || direction === "above") ? [newNode, leaf] : [leaf, newNode];
+        split.children = [leaf, newNode];
         leaf.parent = split;
         newNode.parent = split;
 
@@ -404,7 +372,33 @@ export class DwindleLayout extends LayoutEngine {
         for (let i = 0; i < leaves.length; i++) leaves[i].window = order[i];
     }
 
+    /**
+     * The window to swap with so that `window` gets the largest tile (the first one, if several are equally
+     * large). If it already has that tile, this is the window it came from, which undoes the promotion.
+     * @returns {KWin.Window|null}
+     */
+    getPromotionPartner(window, output) {
+        const leaves = this._getVisibleLeaves(this._getTree(output));
+        const areaOf = (leaf) => leaf.box.width * leaf.box.height;
+        let largest = null;
+        for (let i = 0; i < leaves.length; i++) {
+            // Equal halves can differ by a pixel, so only a clearly larger tile counts
+            if (!largest || areaOf(leaves[i]) > areaOf(largest) * 1.01) largest = leaves[i];
+        }
+        if (!largest) return null;
+        if (largest.window !== window) {
+            this.lastPromotion = { window: window, partner: largest.window };
+            return largest.window;
+        }
+        const last = this.lastPromotion;
+        this.lastPromotion = null;
+        const canUndo = last && last.window === window && leaves.some((leaf) => leaf.window === last.partner);
+        return canUndo ? last.partner : null;
+    }
+
     forgetWindow(window) {
+        const last = this.lastPromotion;
+        if (last && (last.window === window || last.partner === window)) this.lastPromotion = null;
         this.trees.forEach((root, surfaceId) => {
             const leaf = this._findLeaf(root, window);
             if (!leaf) return;

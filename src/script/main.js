@@ -42,7 +42,7 @@ const BUILTIN_SHORTCUTS = {
     toggle_maximize: "Toggle Maximize",
     toggle_desktop_isolation: "Toggle Desktop Isolation (Per-Desktop Layouts)",
     cycle_layout: "Cycle Layout on Current Monitor",
-    promote_master: "Promote Active Window to Master Position",
+    promote_master: "Promote Active Window to Master / Largest Tile",
     focus_left: "Focus Left",
     focus_right: "Focus Right",
     focus_up: "Focus Up",
@@ -85,6 +85,7 @@ export function HilbertEngine() {
 
     this.windowOrderMap = new Map(); // surfaceId -> windows laid out there, in order
     this._retilingSurfaces = new Set();
+    this._lastCloseMs = 0;
     this._pendingNiriDriftWindows = [];
     this._hiddenSpawnWindows = new Map(); // window -> its own opacity
     this._registeredCustomShortcutIds = new Set();

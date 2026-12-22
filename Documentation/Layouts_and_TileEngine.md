@@ -43,16 +43,18 @@ classDiagram
 - **Class:** `DwindleLayout`
 - **Algorithm:**
   - Builds a recursive binary tree where each new window splits the **focused** window's tile across its longer side, as in Hyprland. **New Window Placement** only applies to Columns.
-  - The new window continues a clockwise spiral: right, below, left, above, and again. Opening windows one after another, each taking the focus, gives:
+  - The new window goes to the right of the focused one, or below it if the tile is taller than wide. Older windows never change sides. Opening windows one after another, each taking the focus, gives:
     ```
     +-------------------+-------------------+
     |                   |         2         |
     |         1         +---------+---------+
-    |                   |    4    |    3    |
-    |                   |         |         |
-    +-------------------+---------+---------+
+    |                   |         |    4    |
+    |                   |    3    +----+----+
+    |                   |         | 5  | 6  |
+    +-------------------+---------+----+----+
     ```
-    The 5th window goes above the 4th, the 6th right of the 5th, and so on. A window that was not the newest of its split, such as 1, gets the new window to its right or below it.
+  - If the focused tile is too small to split (parts under about 100 px, or under the window's minimum size, which KWin sets to at least 150 x 150 for windows with a title bar), the largest tile with enough room is split instead.
+  - `Meta+Return` swaps the focused window with the largest tile. Pressing it again swaps them back.
 
 ---
 

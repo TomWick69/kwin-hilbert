@@ -49,12 +49,18 @@ export function applyEngineInput(HilbertEngine) {
         return true;
     };
 
+    /** Gives the active window the main tile: the largest one in Dwindle, the first one elsewhere. */
     HilbertEngine.prototype.promoteMaster = function() {
         const window = workspace.activeWindow;
         if (!this._canManage(window)) return;
-        const master = this.getWindowOrder(WorkspaceUtils.getCurrentSurfaceId(WorkspaceUtils.getWindowOutput(window)))[0];
-        if (master && this.swapWindows(window, master)) {
-            print(`[Hilbert] Promoted '${WorkspaceUtils.getAppName(window)}' to master position`);
+        const output = WorkspaceUtils.getWindowOutput(window);
+        const surfaceId = WorkspaceUtils.getCurrentSurfaceId(output);
+        const order = this.getWindowOrder(surfaceId);
+        if (!order.includes(window)) return;
+        const layout = this.layoutManager.getActiveLayout(surfaceId);
+        const partner = typeof layout.getPromotionPartner === "function" ? layout.getPromotionPartner(window, output) : order[0];
+        if (partner && this.swapWindows(window, partner)) {
+            print(`[Hilbert] Swapped '${WorkspaceUtils.getAppName(window)}' with the main tile`);
         }
     };
 
