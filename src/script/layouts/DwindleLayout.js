@@ -12,12 +12,16 @@
  * - O(N) bottom-up subtree min-size propagation with zero per-node allocations
  * - Overflow-aware leaf splitting so deep spirals (11-50+ windows) never collapse
  * - Mouse resizing moves exactly the border that was dragged
- * - Honors windowSpawnPlacement (Start / End / Left of Active / Right of Active)
+ * - A new window splits the focused one and spirals inwards clockwise, like Hyprland:
+ *   right, below, left, above, and again. "New Window Placement" only applies to Columns.
  */
 
 import { LayoutEngine } from "../core/LayoutEngine.js";
 import { WorkspaceUtils } from "../utils/WorkspaceUtils.js";
 import { GeometryUtils } from "../utils/GeometryUtils.js";
+
+// Clockwise, the order in which new windows spiral inwards
+const SPIRAL = ["right", "below", "left", "above"];
 
 class DwindleNode {
     constructor(window = null) {
@@ -29,6 +33,7 @@ class DwindleNode {
         this.stacked = false; // Direction used by the last pass; differs from splitTop only when min sizes force it
         this.splitRatio = 1.0; // 1.0 = 50/50 split ratio
         this.visible = true; // false while every window below this node is away
+        this.arrival = null; // Side of its split this leaf was created on (see SPIRAL), null for the first window
         this.box = { x: 0, y: 0, width: 0, height: 0 };
         // Cached bottom-up min-sizes (mutated in-place to avoid heap allocations per recalc)
         this._minW = 40;
@@ -106,31 +111,72 @@ export class DwindleLayout extends LayoutEngine {
     // --- Insertion ---
 
     /**
-     * Picks the leaf a new window splits, from its neighbours in the window order. That order already
-     * follows the "New Window Placement" setting, so End continues the classic Fibonacci spiral
-     * (Right -> Down -> Right -> Down) and Left / Right of Active split the focused window.
-     * @returns {{leaf: DwindleNode, first: boolean}} first = the new window goes left of / above the leaf
+     * Picks the leaf a new window splits: the focused window's. Several windows that arrive in one pass
+     * (at startup or on a layout switch) each split the one before, as if each had taken the focus.
+     * @param {KWin.Window|null} previous Window inserted just before in the same pass
+     * @returns {DwindleNode}
      */
-    _findInsertTarget(root, windows, index) {
-        const placement = this.getSettings().windowSpawnPlacement;
-        const insertBefore = (placement === 0 || placement === 2);
-        const search = (step) => {
-            for (let i = index + step; i >= 0 && i < windows.length; i += step) {
-                const leaf = this._findLeaf(root, windows[i]);
-                if (leaf) return leaf;
-            }
-            return null;
+    _findInsertTarget(root, window, previous) {
+        const visibleLeaf = (candidate) => {
+            const leaf = candidate && candidate !== window ? this._findLeaf(root, candidate) : null;
+            return leaf && leaf.visible ? leaf : null;
         };
-        const preferred = search(insertBefore ? 1 : -1);
-        if (preferred) return { leaf: preferred, first: insertBefore };
-        const other = search(insertBefore ? -1 : 1);
-        if (other) return { leaf: other, first: !insertBefore };
-        // Only windows that are away are left in the tree
-        const leaves = this._getLeaves(root);
-        return { leaf: leaves[leaves.length - 1], first: false };
+        let leaf = visibleLeaf(previous);
+        // A launcher often has the focus while an app opens, so fall back to the windows that had it before
+        const registry = this.engine.registry;
+        const candidates = [workspace.activeWindow, registry.lastActiveWindow, registry.previousActiveWindow];
+        for (let i = 0; i < candidates.length && !leaf; i++) leaf = visibleLeaf(candidates[i]);
+        return leaf || this._findNewestLeaf(root);
     }
 
-    _insertWindow(root, window, target, area, gaps) {
+    /** The innermost leaf of the spiral, which is the newest window. Visible leaves come first. */
+    _findNewestLeaf(root) {
+        let best = null;
+        let bestScore = -1;
+        const visit = (node, depth) => {
+            if (!node.isLeaf) {
+                visit(node.children[0], depth + 1);
+                visit(node.children[1], depth + 1);
+                return;
+            }
+            const score = depth + (node.visible ? 1e6 : 0);
+            if (score >= bestScore) {
+                bestScore = score;
+                best = node;
+            }
+        };
+        visit(root, 0);
+        return best;
+    }
+
+    /**
+     * Side of a leaf where the new window goes. The split follows the shape of the tile (side by side
+     * if it is wider than tall), and the side continues the spiral clockwise from where the leaf itself
+     * was created. On a landscape monitor this gives right, below, left, above, and again.
+     * A leaf that is not on that side any more (the first window, or one that was split since) has
+     * no direction: new windows go right of or below it.
+     */
+    _chooseDirection(leaf, stacked) {
+        const arrival = this._getArrival(leaf);
+        if (!arrival) return stacked ? "below" : "right";
+        const start = SPIRAL.indexOf(arrival);
+        for (let step = 1; step <= SPIRAL.length; step++) {
+            const direction = SPIRAL[(start + step) % SPIRAL.length];
+            if ((direction === "below" || direction === "above") === stacked) return direction;
+        }
+        return stacked ? "below" : "right";
+    }
+
+    /** The side a leaf was created on, if it is still there in its split. Closing its newer sibling puts it back. */
+    _getArrival(leaf) {
+        const parent = leaf.parent;
+        if (!leaf.arrival || !parent) return null;
+        const after = parent.children[1] === leaf;
+        const side = parent.splitTop ? (after ? "below" : "above") : (after ? "right" : "left");
+        return side === leaf.arrival ? side : null;
+    }
+
+    _insertWindow(root, window, leaf, area, gaps) {
         const newNode = new DwindleNode(window);
         if (!root) {
             newNode.setBox(area.x, area.y, area.width, area.height);
@@ -146,8 +192,6 @@ export class DwindleLayout extends LayoutEngine {
         const fitsBeside = (leaf) => leaf.box.width >= minWidth(leaf.window) + newMinW + gaps.innerHoriz;
         const fitsBelow = (leaf) => leaf.box.height >= minHeight(leaf.window) + newMinH + gaps.innerVert;
 
-        let leaf = target.leaf;
-        let first = target.first;
         // Overflow protection: when the target is too small to split without collapsing below minSize, split the
         // largest leaf that has room, so high window counts (11-50+) stay cleanly tiled with zero overlap.
         if (leaf.visible && !fitsBeside(leaf) && !fitsBelow(leaf)) {
@@ -162,28 +206,26 @@ export class DwindleLayout extends LayoutEngine {
                     leaf = candidate;
                 }
             }
-            if (leaf !== target.leaf) first = false;
         }
 
-        const split = new DwindleNode();
+        // Split direction: whichever fits the minimum sizes, else across the longer side of the tile.
+        // Choose the side before replacing `leaf` in its parent, because _getArrival inspects parent.children.
         const box = leaf.box;
+        const beside = fitsBeside(leaf);
+        const below = fitsBelow(leaf);
+        const splitTop = (beside !== below) ? below : box.height > box.width;
+        const direction = this._chooseDirection(leaf, splitTop);
+
+        const split = new DwindleNode();
         const parent = leaf.parent;
         split.setBox(box.x, box.y, box.width, box.height);
+        split.splitTop = splitTop;
         split.parent = parent;
         if (parent) parent.children[parent.children[0] === leaf ? 0 : 1] = split;
         else root = split;
 
-        // Split direction: whichever fits the minimum sizes, else along the long side of extreme shapes,
-        // else the opposite of the parent. The first split goes right, unless the monitor is portrait.
-        const beside = fitsBeside(leaf);
-        const below = fitsBelow(leaf);
-        if (beside !== below) split.splitTop = below;
-        else if (!parent) split.splitTop = box.height > box.width * 1.2;
-        else if (box.width > box.height * 2.2) split.splitTop = false;
-        else if (box.height > box.width * 2.2) split.splitTop = true;
-        else split.splitTop = !parent.splitTop;
-
-        split.children = first ? [newNode, leaf] : [leaf, newNode];
+        newNode.arrival = direction;
+        split.children = (direction === "left" || direction === "above") ? [newNode, leaf] : [leaf, newNode];
         leaf.parent = split;
         newNode.parent = split;
 
@@ -322,10 +364,12 @@ export class DwindleLayout extends LayoutEngine {
                     measure();
                     this._arrange(root, gaps, null);
                 }
+                let previous = null;
                 for (let i = 0; i < windows.length; i++) {
                     if (seated.has(windows[i])) continue;
-                    const target = root ? this._findInsertTarget(root, windows, i) : null;
+                    const target = root ? this._findInsertTarget(root, windows[i], previous) : null;
                     root = this._insertWindow(root, windows[i], target, area, gaps);
+                    previous = windows[i];
                 }
             }
             measure();

@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Layouts**: Windows return to their place after fullscreen, minimize, maximize and layout or desktop switches. Dragging a border moves that border, corners move both. Niri columns no longer appear on the neighboring monitor. Columns: "Increase Width" never makes a window narrower.
-- **Placement**: Dwindle follows the "New Window Placement" setting. Windows return to their monitor after a replug. "Keep Above" windows no longer share a tile. Windows on other Activities no longer take up space. Floating a window restores its last floating place and keeps small apps small.
+- **Placement**: Dwindle splits the focused window, and new windows spiral inwards clockwise (right, below, left, above), as in Hyprland. "New Window Placement" now only applies to Columns. Windows return to their monitor after a replug. "Keep Above" windows no longer share a tile. Windows on other Activities no longer take up space. Floating a window restores its last floating place and keeps small apps small.
 - **Plasma 6.7+**: Separate virtual desktops for each monitor are supported.
 - **Rules**: A rule with a mistake is skipped instead of matching every window. Every change of a rule applies to open windows.
 - **Shortcuts**: Custom shortcuts fire once after a hot-reload, accept arguments such as `set_layout dwindle`, and can be edited in System Settings and the tray without losing lines.

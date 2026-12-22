@@ -13,8 +13,8 @@ Changed behaviour to know about:
        pseudo-tile Meta+Shift+Y.
   H5   Releases contain the tray and hilbert-osd as Python files. The bug was deeper than the
        missing file: a packed tray cannot use the system's Kirigami.
-  M9   Dwindle follows "New Window Placement" now. Its default is still "End", as before.
-       Choose "Right of Active Window" to split the focused window.
+  M9   Dwindle always splits the focused window, and new windows spiral clockwise (right,
+       below, left, above). "New Window Placement" only applies to Columns.
   L10  A custom shortcut with a non-English name gets a new ID, so its key has to be assigned
        once more.
 
