@@ -17,7 +17,7 @@ Item {
         ignoreUnknownSignals: true
         function onConfigChanged() {
             if (scriptRoot.engineInstance && typeof scriptRoot.engineInstance.reloadConfiguration === "function") {
-                scriptRoot.engineInstance.reloadConfiguration(true, false);
+                scriptRoot.engineInstance.reloadConfiguration(false);
             }
         }
     }
@@ -27,7 +27,7 @@ Item {
         ignoreUnknownSignals: true
         function onConfigChanged() {
             if (scriptRoot.engineInstance && typeof scriptRoot.engineInstance.reloadConfiguration === "function") {
-                scriptRoot.engineInstance.reloadConfiguration(true, false);
+                scriptRoot.engineInstance.reloadConfiguration(false);
             }
         }
     }
@@ -63,8 +63,24 @@ Item {
     Component {
         id: shortcutComponent
         ShortcutHandler {
-            property var _hilbertCb: null
+            // Re-registering a shortcut replaces this function, so one press can never run two of them
+            property var callback: null
+            onActivated: if (callback) callback()
         }
+    }
+
+    DBusCall {
+        id: messageCall
+        service: "org.kde.plasmashell"
+        path: "/org/kde/osdService"
+        dbusInterface: "org.kde.osdService"
+        method: "showText"
+    }
+
+    /** Shows a short message on the screen, like Plasma does for the volume. */
+    function showMessage(text) {
+        messageCall.arguments = ["preferences-system-windows", text];
+        messageCall.call();
     }
 
     function _releaseTimer(timer) {
@@ -107,6 +123,7 @@ Item {
         }
     }
 
+    /** Only works if KWin was started with QML_XHR_ALLOW_FILE_READ=1. Returns null otherwise. */
     function readConfigFile(relativePath) {
         if (scriptRoot._xhrFileReadBlocked || !relativePath) return null;
         try {
@@ -130,6 +147,7 @@ Item {
             if ((xhr.status === 200 || xhr.status === 0) && xhr.responseText && xhr.responseText.length > 0) {
                 return xhr.responseText;
             }
+            scriptRoot._xhrFileReadBlocked = true; // Do not repeat Qt's warning on every reload
         } catch (e) {
             scriptRoot._xhrFileReadBlocked = true;
         }
@@ -137,65 +155,32 @@ Item {
     }
 
     function createShortcut(id, title, sequence, callback) {
-        try {
-            var existing = scriptRoot._shortcutMap[id];
-            if (existing) {
-                try {
-                    if (typeof title === "string" && existing.text !== title) {
-                        existing.text = title;
-                    }
-                    if (typeof sequence === "string" && sequence.length > 0 && existing.sequence !== sequence) {
-                        existing.sequence = sequence;
-                    }
-                    if (existing._hilbertCb && typeof existing.activated === "object" && typeof existing.activated.disconnect === "function") {
-                        try { existing.activated.disconnect(existing._hilbertCb); } catch (de) {}
-                    }
-                    if (typeof callback === "function") {
-                        existing.activated.connect(callback);
-                        existing._hilbertCb = callback;
-                    }
-                } catch (ue) {}
-                return existing;
-            }
-            var obj = null;
-            if (shortcutComponent.status === Component.Ready) {
-                obj = shortcutComponent.createObject(scriptRoot, {
-                    "name": String(id),
-                    "text": String(title),
-                    "sequence": String(sequence || "")
-                });
-            }
-            if (!obj) {
-                var safeId = JSON.stringify(String(id));
-                var safeTitle = JSON.stringify(String(title));
-                var safeSeq = JSON.stringify(String(sequence || ""));
-                var qmlString = "import QtQuick\nimport org.kde.kwin\nShortcutHandler {\n    property var _hilbertCb: null\n    name: " + safeId + "\n    text: " + safeTitle + "\n    sequence: " + safeSeq + "\n}";
-                obj = Qt.createQmlObject(qmlString, scriptRoot, "Shortcut_" + String(id).replace(/[^a-zA-Z0-9_]/g, "_"));
-            }
-            if (obj && typeof callback === "function") {
-                obj.activated.connect(callback);
-                obj._hilbertCb = callback;
-            }
-            scriptRoot._shortcutMap[id] = obj;
-            return obj;
-        } catch (e) {
-            console.warn("[Hilbert] Failed to create shortcut " + id + ": " + e);
+        var shortcut = scriptRoot._shortcutMap[id];
+        if (shortcut) {
+            shortcut.text = title;
+            shortcut.callback = callback;
+            return shortcut;
+        }
+        shortcut = shortcutComponent.createObject(scriptRoot, {
+            "name": id,
+            "text": title,
+            "sequence": sequence,
+            "callback": callback
+        });
+        if (!shortcut) {
+            console.warn("[Hilbert] Failed to create shortcut " + id + ": " + shortcutComponent.errorString());
             return null;
         }
+        scriptRoot._shortcutMap[id] = shortcut;
+        return shortcut;
     }
 
     function unregisterShortcut(id) {
-        try {
-            var existing = scriptRoot._shortcutMap[id];
-            if (!existing) return;
-            delete scriptRoot._shortcutMap[id];
-            try {
-                if (existing._hilbertCb && existing.activated) {
-                    existing.activated.disconnect(existing._hilbertCb);
-                }
-            } catch (e) {}
-            try { existing.destroy(); } catch (e) {}
-        } catch (e) {}
+        var shortcut = scriptRoot._shortcutMap[id];
+        if (!shortcut) return;
+        delete scriptRoot._shortcutMap[id];
+        shortcut.callback = null;
+        shortcut.destroy();
     }
 
     Component.onDestruction: {
@@ -248,6 +233,7 @@ Item {
                     "registerShortcut": createShortcut,
                     "unregisterShortcut": unregisterShortcut,
                     "readConfigFile": readConfigFile,
+                    "showMessage": showMessage,
                     "qmlHandlesConfigChanged": true,
                     "setTimeout": setTimeout,
                     "clearTimeout": clearTimeout

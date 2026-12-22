@@ -5,11 +5,10 @@ After=graphical-session.target plasma-kwin_wayland.service
 
 [Service]
 Type=simple
-ExecStart=/bin/bash -c "mkdir -p %h/.config/hilbert && exec %h/.local/bin/hilbert-osd >> %h/.config/hilbert/hilbert-osd.log 2>&1"
+ExecStart=/bin/sh -c 'mkdir -p "$$HOME/.config/hilbert" && exec "$$HOME/.local/bin/hilbert-osd" >> "$$HOME/.config/hilbert/hilbert-osd.log" 2>&1'
 Restart=on-failure
 RestartSec=2s
-StandardOutput=null
-StandardError=null
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=graphical-session.target

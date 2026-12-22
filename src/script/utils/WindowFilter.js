@@ -5,90 +5,81 @@
 import { WorkspaceUtils } from "./WorkspaceUtils.js";
 import { TileNodeUtils } from "./TileNodeUtils.js";
 
+const NORMAL_LAYER = 2; // KWin::NormalLayer
+
 export class WindowFilter {
     static _matchesIdentity(re, w) {
         const rc = w.resourceClass;
         if (rc && re.test(rc)) return true;
         const rn = w.resourceName;
-        if (rn && rn !== rc && re.test(rn)) return true;
-        const aid = w.appId;
-        if (aid && aid !== rc && aid !== rn && re.test(aid)) return true;
-        return false;
+        return !!(rn && rn !== rc && re.test(rn));
     }
 
-    static getValidWindowsForSurface(output, desktop, engine) {
+    /**
+     * True for a window that is out of the grid only for now: fullscreen, or pinned with Keep Above / Keep Below.
+     */
+    static isSuspended(w) {
+        return !!w.fullScreen || (typeof w.layer === "number" && w.layer !== NORMAL_LAYER);
+    }
+
+    /**
+     * True if a maximized window should stay out of the grid. Windows that opened maximized are tiled,
+     * and a maximize flag that does not match the real size is stale, so it is cleared.
+     */
+    static _isKeptMaximized(w, area, now) {
+        if (!WorkspaceUtils.isMaximized(w)) return false;
+        const mode = w.maximizeMode;
+        if (w._hilbertSpawnUnmaxUntil && now < w._hilbertSpawnUnmaxUntil) return false;
+        if (w._hilbertMaxChangingUntil && now < w._hilbertMaxChangingUntil) return true;
+
+        const fg = w.frameGeometry;
+        const stale = fg && area && (
+            ((mode & 2) !== 0 && fg.width < area.width - 120) ||
+            ((mode & 1) !== 0 && fg.height < area.height - 180)
+        );
+        if (stale) TileNodeUtils.untileWindow(w, true);
+        return !stale;
+    }
+
+    /**
+     * Collects the windows that have a place on a surface (monitor + desktop):
+     * - tiled: visible now, so they are laid out
+     * - away:  expected back, so layouts keep their place for them. Minimized, maximized, suspended,
+     *          on another activity, or on another desktop while all desktops share one layout.
+     * @returns {{tiled: KWin.Window[], away: KWin.Window[]}|null} null while the screen is locked
+     */
+    static collectSurfaceWindows(output, desktop, engine) {
         const allWin = WorkspaceUtils.getWorkspaceWindows();
-        const len = allWin.length;
-        const now = Date.now();
-        const lockRe = WindowFilter.LOCKSCREEN_REGEX;
-        const ignoreRe = WindowFilter.IGNORE_REGEX;
-        const closing = engine.closingWindows;
         const registry = engine.registry;
-        const isSingleScreen = !(typeof workspace !== "undefined" && workspace.screens && workspace.screens.length > 1);
-        const validWindows = [];
+        const now = Date.now();
+        const area = WorkspaceUtils.getUsableArea(output, null);
+        const tiled = [];
+        const away = [];
 
-        // Compute usable area ONCE (excludes thick panels/docks) so legitimately maximized windows are never falsely flagged as stale
-        const usableArea = output ? WorkspaceUtils.getUsableArea(output, null) : null;
-
-        for (let i = 0; i < len; i++) {
+        for (let i = 0; i < allWin.length; i++) {
             const w = allWin[i];
             if (!w) continue;
 
-            const layer = w.layer;
-            if (w.lockScreen || layer === 10 || WindowFilter._matchesIdentity(lockRe, w)) {
-                print("[Hilbert] Login/lock screen greeter detected. Operating in pure vanilla mode.");
-                return null;
-            }
-
-            if (!w.normalWindow || w.specialWindow || w.minimized || w.splash || w.dock || w.fullScreen || (typeof layer === "number" && layer !== 2) || closing.has(w) || w._hilbertSpawnDelayActive) {
-                continue;
-            }
-
-            // Allow startup-maximized windows through during spawn unmaximize window; heal genuinely stale maximizeMode flags
-            const maxMode = w.maximizeMode;
-            if (typeof maxMode === "number" && maxMode !== 0) {
-                const unmaxUntil = w._hilbertSpawnUnmaxUntil;
-                const isStartupUnmax = !!(unmaxUntil && now < unmaxUntil);
-                if (!isStartupUnmax) {
-                    const isTransitioning = !!(w._hilbertMaxChangingUntil && now < w._hilbertMaxChangingUntil);
-                    const fg = w.frameGeometry;
-                    const refArea = usableArea || (output ? output.geometry : null);
-                    const staleMaxFlag = !isTransitioning && fg && refArea && (
-                        ((maxMode & 2) !== 0 && fg.width < refArea.width - 120) ||
-                        ((maxMode & 1) !== 0 && fg.height < refArea.height - 180)
-                    );
-                    if (staleMaxFlag) {
-                        TileNodeUtils.untileWindow(w, true);
-                    } else {
-                        continue;
-                    }
-                }
-            }
-
-            if (WindowFilter._matchesIdentity(ignoreRe, w)) {
-                continue;
-            }
-
-            if (!isSingleScreen && !WorkspaceUtils.isWindowOnScreen(w, output)) {
-                continue;
-            }
-            if (!WorkspaceUtils.isWindowOnDesktop(w, desktop)) {
-                continue;
-            }
-
             const entry = registry.getEntry(w);
-            if (!entry) continue;
-            if (entry.state === "tiled") {
-                validWindows.push(w);
-            } else if (entry.state === "floating") {
-                TileNodeUtils.untileWindow(w);
+            if (!entry || entry.state !== "tiled") {
+                if (w.lockScreen || WindowFilter._matchesIdentity(WindowFilter.LOCKSCREEN_REGEX, w)) return null;
+                continue;
             }
+            if (!WorkspaceUtils.isWindowOnScreen(w, output)) continue;
+
+            const onDesktop = WorkspaceUtils.isWindowOnDesktop(w, desktop);
+            if (!onDesktop && WorkspaceUtils.perDesktopIsolation) continue;
+
+            const visible = onDesktop && !w.minimized && !w._hilbertSpawnDelayActive &&
+                !WindowFilter.isSuspended(w) && WorkspaceUtils.isWindowOnCurrentActivity(w) &&
+                !WindowFilter._isKeptMaximized(w, area, now);
+            // Ending a stale maximized state can return the window to another monitor
+            if (WorkspaceUtils.isWindowOnScreen(w, output)) (visible ? tiled : away).push(w);
         }
 
-        return validWindows;
+        return { tiled: tiled, away: away };
     }
 }
 
-// Anchored exact system lockscreen/greeter identifiers so normal apps like "my-greeter-tool" never freeze tiling
+// Exact lock screen and login greeter names, so apps such as "my-greeter-tool" never stop tiling
 WindowFilter.LOCKSCREEN_REGEX = /^(?:(?:org\.kde\.)?(?:kscreenlocker(?:_greet)?|sddm-greeter(?:-qt6)?)|lockscreen)$/i;
-WindowFilter.IGNORE_REGEX = /^(?:(?:org\.kde\.)?(?:kscreenlocker(?:_greet)?|sddm-greeter(?:-qt6)?|polkit-kde-authentication-agent-1)|polkit-.*-agent.*)$/i;

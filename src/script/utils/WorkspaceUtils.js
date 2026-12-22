@@ -131,18 +131,98 @@ WorkspaceUtils.computeSurfaceId = function(output, currentDesktop) {
         return outName + "_" + cdId;
     }
 
-    /**
-     * Splits a tile into two child tiles along the given direction.
-     * @param {KWin.Tile} tile Target tile to split
-     * @param {number} direction DIRECTION_HORIZONTAL (0) or DIRECTION_VERTICAL (1)
-     */
+/**
+ * The virtual desktop shown on a monitor. Plasma 6.7+ can show a different one on each monitor
+ * (PerOutputVirtualDesktops); older versions have a single current desktop.
+ */
+WorkspaceUtils.getCurrentDesktop = function(output) {
+        if (typeof workspace === "undefined" || !workspace) return null;
+        if (output && typeof workspace.currentDesktopForScreen === "function") {
+            try {
+                const desktop = workspace.currentDesktopForScreen(output);
+                if (desktop) return desktop;
+            } catch (e) {}
+        }
+        return workspace.currentDesktop || null;
+    }
+
+/** Surface ID (monitor + desktop) of what a monitor is showing now. */
+WorkspaceUtils.getCurrentSurfaceId = function(output) {
+        return WorkspaceUtils.computeSurfaceId(output, WorkspaceUtils.getCurrentDesktop(output));
+    }
+
+/** Monitor a window is on, falling back to the active one. */
+WorkspaceUtils.getWindowOutput = function(window) {
+        return (window && window.output) || workspace.activeScreen || (workspace.screens && workspace.screens[0]) || null;
+    }
+
+/**
+ * Name of a window's app for log messages. Titles must never be logged: they are private, and a web page could
+ * choose one that looks like a message from Hilbert to the programs reading the log.
+ */
+WorkspaceUtils.getAppName = function(window) {
+        const name = String((window && (window.resourceClass || window.resourceName)) || "unknown app");
+        return name.replace(/[^\w.@+ -]/g, "?").slice(0, 80);
+    }
+
+/** True if a window is maximized in at least one direction. */
+WorkspaceUtils.isMaximized = function(window) {
+        const mode = window.maximizeMode;
+        return typeof mode === "number" && mode !== 0;
+    }
+
+/** False only for windows that belong to other Plasma Activities. */
+WorkspaceUtils.isWindowOnCurrentActivity = function(window) {
+        const activities = window.activities;
+        const current = workspace.currentActivity;
+        if (!activities || !activities.length || !current) return true;
+        return activities.indexOf(current) !== -1;
+    }
+
+/** Changes whenever a monitor is added, removed, moved or resized. */
+WorkspaceUtils.getScreenSignature = function() {
+        const screens = workspace.screens || [];
+        const parts = [];
+        for (let i = 0; i < screens.length; i++) {
+            const g = screens[i].geometry;
+            parts.push(`${screens[i].name}:${g.x},${g.y},${g.width}x${g.height}`);
+        }
+        return parts.sort().join("|");
+    }
+
+WorkspaceUtils.findScreen = function(name) {
+        const screens = workspace.screens || [];
+        for (let i = 0; i < screens.length; i++) {
+            if (screens[i].name === name) return screens[i];
+        }
+        return null;
+    }
+
+/** Monitor KWin assigns to a window centred on this point (same rule as KWin's Workspace::outputAt). */
+WorkspaceUtils.getNearestScreen = function(x, y) {
+        const screens = workspace.screens || [];
+        let best = null;
+        let bestDistance = Infinity;
+        for (let i = 0; i < screens.length; i++) {
+            const g = screens[i].geometry;
+            const dx = Math.max(g.x, Math.min(x, g.x + g.width - 1)) - x;
+            const dy = Math.max(g.y, Math.min(y, g.y + g.height - 1)) - y;
+            const distance = dx * dx + dy * dy;
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = screens[i];
+            }
+        }
+        return best;
+    }
+
 WorkspaceUtils.getUsableArea = function(output, sampleWin) {
         // Option 0 is KWin::PlacementArea (and Option 2 is KWin::MaximizeArea).
         // Both exclude static struts (static panels) while NOT excluding auto-hide panels.
         const opt = (typeof KWin !== "undefined" && typeof KWin.PlacementArea !== "undefined") ? KWin.PlacementArea : 0;
         if (output) {
             try {
-                const area = workspace.clientArea(opt, output, workspace.currentDesktop);
+                const area = workspace.clientArea(opt, output, WorkspaceUtils.getCurrentDesktop(output));
                 if (area && area.width > 100 && area.height > 100) return area;
             } catch (e) {}
         }
@@ -154,4 +234,3 @@ WorkspaceUtils.getUsableArea = function(output, sampleWin) {
         }
         return (output && output.geometry) ? output.geometry : { x: 0, y: 0, width: 1920, height: 1080 };
     }
-

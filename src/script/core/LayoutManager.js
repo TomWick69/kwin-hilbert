@@ -15,7 +15,7 @@ import { ScrollableNiriLayout } from "../layouts/ScrollableNiriLayout.js";
 import { FloatingLayout } from "../layouts/FloatingLayout.js";
 import { MasterStackLayout } from "../layouts/MasterStackLayout.js";
 import { WorkspaceUtils } from "../utils/WorkspaceUtils.js";
-import { TileNodeUtils } from "../utils/TileNodeUtils.js";
+import { WindowFilter } from "../utils/WindowFilter.js";
 
 export class LayoutManager {
     constructor(engine = null) {
@@ -105,164 +105,69 @@ export class LayoutManager {
         return this.getLayout(layoutId);
     }
 
-    setActiveLayoutId(surfaceId, layoutId, output = null, desktop = null) {
-        if (!this.layouts.has(layoutId)) return;
-        const oldId = this.getActiveLayoutId(surfaceId);
-        if (oldId !== layoutId) {
-            try {
-                const dwindle = this.layouts.get("dwindle");
-                if (dwindle && dwindle.trees) {
-                    dwindle.trees.delete(surfaceId);
-                }
-            } catch (e) {}
+    /**
+     * Switches what a monitor is showing to another layout. The window order carries over, and every
+     * layout keeps its own splits, columns and sizes for when it is used again.
+     */
+    setActiveLayoutId(layoutId, output) {
+        if (!this.layouts.has(layoutId)) return false;
+        const desktop = WorkspaceUtils.getCurrentDesktop(output);
+        const surfaceId = WorkspaceUtils.computeSurfaceId(output, desktop);
+        if (this.getActiveLayoutId(surfaceId) === layoutId) return false;
+        const found = WindowFilter.collectSurfaceWindows(output, desktop, this.engine);
+        if (!found) return false;
 
-            // Strictly scope cleanup to windows on THIS surface (never corrupt other monitors or desktops)
-            try {
-                const targetOutName = output ? (output.name || String(output)) : this._extractOutputName(surfaceId);
-                const curDesktop = desktop || (typeof workspace !== "undefined" ? workspace.currentDesktop : null);
-                const wins = WorkspaceUtils.getWorkspaceWindows();
-                const reg = this.engine ? this.engine.registry : null;
-
-                for (let i = 0; i < wins.length; i++) {
-                    const w = wins[i];
-                    if (!w || !w.normalWindow) continue;
-
-                    // Strictly match screen output
-                    if (output) {
-                        if (!WorkspaceUtils.isWindowOnScreen(w, output)) continue;
-                    } else if (targetOutName) {
-                        const wOut = w.output;
-                        const wOutName = wOut ? (wOut.name || String(wOut)) : "";
-                        if (wOutName && wOutName !== targetOutName) continue;
-                    }
-
-                    // Strictly match virtual desktop when per-desktop isolation is active
-                    if (WorkspaceUtils.perDesktopIsolation && curDesktop) {
-                        if (!WorkspaceUtils.isWindowOnDesktop(w, curDesktop)) continue;
-                    }
-
-                    const entry = reg ? reg.getEntry(w) : null;
-                    if (entry && entry.state !== "tiled") continue;
-
-                    delete w._hilbertFloatingLayoutApplied;
-                    delete w._hilbertMinEffectiveWidth;
-                    delete w._hilbertMinEffectiveHeight;
-                    delete w._hilbertPseudo;
-                    delete w._hilbertPseudoSize;
-                    if (layoutId === "floating") {
-                        delete w._hilbertCellRect;
-                    }
-                    // Preserve legitimately maximized windows on this surface when switching layouts
-                    const isMax = (typeof w.maximizeMode === "number" && w.maximizeMode !== 0);
-                    if (!isMax) {
-                        TileNodeUtils.untileWindow(w, false);
-                    }
-                    if (entry && typeof entry.absoluteOrder === "number") {
-                        entry.layoutPosition = entry.absoluteOrder;
-                    }
-                }
-                if (reg && this.engine && this.engine.windowOrderMap && this.engine.windowOrderMap.has(surfaceId)) {
-                    const list = this.engine.windowOrderMap.get(surfaceId);
-                    this.engine.windowOrderMap.set(surfaceId, reg.sortWindows(list, false));
-                }
-            } catch (e) {}
-        }
         this.activeLayoutIdBySurface.set(surfaceId, layoutId);
+        const windows = found.tiled.concat(found.away);
+        for (let i = 0; i < windows.length; i++) {
+            delete windows[i]._hilbertMinEffectiveWidth;
+            delete windows[i]._hilbertMinEffectiveHeight;
+            delete windows[i]._hilbertPseudo;
+            delete windows[i]._hilbertPseudoSize;
+        }
+        this.getLayout(layoutId).adoptOrder(surfaceId, this.engine.registry.sortWindows(windows));
+        return true;
     }
 
     /**
-     * Migrates active surface layout IDs and internal layout state maps when toggling desktop isolation,
-     * pruning orphaned entries from the previous key scheme.
+     * Moves the layout choice and all layout state to new surface IDs when desktop isolation is toggled,
+     * dropping what belongs to surfaces that no longer exist.
+     * @param {Map<string, string>} newIds Old surface ID -> new surface ID
      */
-    migrateSurfaces(snapshots, oldToNewSidMap) {
-        const nextActive = new Map();
-        for (let i = 0; i < snapshots.length; i++) {
-            const snap = snapshots[i];
-            const newSid = oldToNewSidMap.get(snap.oldSid);
-            if (newSid) {
-                nextActive.set(newSid, snap.layoutId);
-            }
-        }
-        this.activeLayoutIdBySurface = nextActive;
-
-        const migrateMap = (map) => {
-            if (!map || typeof map.get !== "function") return;
-            const next = new Map();
-            for (const [oldSid, newSid] of oldToNewSidMap.entries()) {
-                if (map.has(oldSid)) {
-                    next.set(newSid, map.get(oldSid));
-                }
-            }
+    migrateSurfaces(newIds) {
+        const maps = [this.activeLayoutIdBySurface];
+        // Pin the layout in use, because the default may differ under the new ID
+        newIds.forEach((newId, oldId) => {
+            this.activeLayoutIdBySurface.set(oldId, this.getActiveLayoutId(oldId));
+        });
+        this.layouts.forEach((layout) => maps.push(...layout.getSurfaceMaps()));
+        for (let i = 0; i < maps.length; i++) {
+            const map = maps[i];
+            const kept = [];
+            newIds.forEach((newId, oldId) => {
+                if (map.has(oldId)) kept.push([newId, map.get(oldId)]);
+            });
             map.clear();
-            for (const [k, v] of next.entries()) {
-                map.set(k, v);
-            }
-        };
-
-        const dwindle = this.layouts.get("dwindle");
-        if (dwindle && dwindle.trees) migrateMap(dwindle.trees);
-
-        const niri = this.layouts.get("niri-scrollable");
-        if (niri) {
-            if (niri.gridStates) migrateMap(niri.gridStates);
-            if (niri.scrollOffsets) migrateMap(niri.scrollOffsets);
-        }
-
-        const master = this.layouts.get("master-stack");
-        if (master) {
-            if (master.masterRatios) migrateMap(master.masterRatios);
-            if (master.stackHeightRatios) migrateMap(master.stackHeightRatios);
-        }
-
-        const floating = this.layouts.get("floating");
-        if (floating && floating.cascadeIndices) migrateMap(floating.cascadeIndices);
-    }
-
-    cycleNextLayout(surfaceId, output = null, desktop = null) {
-        let activeOrder = [];
-        if (this.engine && this.engine.configManager && typeof this.engine.configManager.getGeneralSettings === "function") {
-            const gen = this.engine.configManager.getGeneralSettings();
-            if (gen.cycleDwindle !== false) activeOrder.push("dwindle");
-            if (gen.cycleColumns !== false) activeOrder.push("niri-scrollable");
-            if (gen.cycleMaster !== false) activeOrder.push("master-stack");
-            if (gen.cycleFloating !== false) activeOrder.push("floating");
-        }
-
-        if (activeOrder.length === 0) activeOrder = this.layoutOrder;
-
-        const currentId = this.getActiveLayoutId(surfaceId);
-        const currentIdx = activeOrder.indexOf(currentId);
-        const nextIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % activeOrder.length;
-        const nextId = activeOrder[nextIdx];
-
-        this.setActiveLayoutId(surfaceId, nextId, output, desktop);
-        return this.getLayout(nextId);
-    }
-
-    applyLayoutToSurface(tileManager, windows, surfaceId, output) {
-        try {
-            if (!tileManager || !tileManager.rootTile || !windows) return;
-            const layoutId = this.getActiveLayoutId(surfaceId);
-            const layoutEngine = this.getLayout(layoutId);
-
-            TileNodeUtils.resetRootTile(tileManager.rootTile);
-            layoutEngine.applyLayout(tileManager.rootTile, windows, output, surfaceId);
-
-            for (let i = 0; i < windows.length; i++) {
-                if (windows[i]) windows[i]._lastHilbertLayout = layoutId;
-            }
-        } catch (e) {
-            print(`[Hilbert] CRITICAL ERROR in applyLayoutToSurface: ${e}\n${e.stack}`);
+            for (let j = 0; j < kept.length; j++) map.set(kept[j][0], kept[j][1]);
         }
     }
 
-    swapWindows(winA, winB, surfaceId, output) {
-        if (!surfaceId || !output) return false;
-        const layoutId = this.getActiveLayoutId(surfaceId);
-        const layoutEngine = this.getLayout(layoutId);
-        if (layoutEngine && typeof layoutEngine.swapWindows === "function") {
-            return layoutEngine.swapWindows(winA, winB, output);
-        }
-        return false;
+    /** Drops every reference to a closed window. */
+    forgetWindow(window) {
+        this.layouts.forEach((layout) => layout.forgetWindow(window));
+    }
+
+    /** Switches a monitor to the next layout that is enabled for cycling. */
+    cycleNextLayout(output) {
+        const gen = this.engine.configManager.getGeneralSettings();
+        let order = [];
+        if (gen.cycleDwindle !== false) order.push("dwindle");
+        if (gen.cycleColumns !== false) order.push("niri-scrollable");
+        if (gen.cycleMaster !== false) order.push("master-stack");
+        if (gen.cycleFloating !== false) order.push("floating");
+        if (order.length === 0) order = this.layoutOrder;
+
+        const current = this.getActiveLayoutId(WorkspaceUtils.getCurrentSurfaceId(output));
+        return this.setActiveLayoutId(order[(order.indexOf(current) + 1) % order.length], output);
     }
 }

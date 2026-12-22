@@ -15,14 +15,6 @@ QQC2.ApplicationWindow {
     visible: false
     title: "Hilbert Control Center"
     
-    // Connect to Python for explicit show/hide
-    Connections {
-        target: backend
-        function onToggleWindow() {
-            if (root.visible) { root.hide(); } else { root.showNormal(); root.requestActivate(); }
-        }
-    }
-    
     footer: QQC2.ToolBar {
         RowLayout {
             anchors.fill: parent
@@ -31,7 +23,7 @@ QQC2.ApplicationWindow {
                 text: "Apply Changes"
                 icon.name: "dialog-ok-apply"
                 onClicked: {
-                    backend.trigger_reload()
+                    backend.apply()
                 }
             }
         }
@@ -70,7 +62,7 @@ QQC2.ApplicationWindow {
                     }
                     
                     PlasmaComponents3.Label {
-                        text: "Hilbert is Active"
+                        text: backend.isRunning ? "Hilbert is Active" : "Hilbert is not running"
                         font.pointSize: 18
                         font.weight: Font.Bold
                         Layout.alignment: Qt.AlignHCenter
@@ -95,7 +87,7 @@ QQC2.ApplicationWindow {
                         PlasmaComponents3.Button {
                             text: "Toggle Pause (Meta+Shift+P)"
                             icon.name: "media-playback-pause"
-                            onClicked: backend.toggle_pause()
+                            onClicked: backend.triggerShortcut("hilbert_toggle_pause")
                         }
                     }
                 }
@@ -121,14 +113,14 @@ QQC2.ApplicationWindow {
                                 onActivated: backend.defaultLayout = currentIndex
                             }
                         }
-                        PlasmaComponents3.CheckBox { text: "Start floating on new monitors"; checked: backend.startFloatingDefault; onCheckedChanged: backend.startFloatingDefault = checked }
+                        PlasmaComponents3.CheckBox { text: "Start floating on new monitors"; checked: backend.startFloatingDefault; onToggled: backend.startFloatingDefault = checked }
                         
                         PlasmaComponents3.Label { text: "Active Layouts in Cycle Rotation:" }
                         RowLayout {
-                            PlasmaComponents3.CheckBox { text: "Dwindle"; checked: backend.cycleDwindle; onCheckedChanged: backend.cycleDwindle = checked }
-                            PlasmaComponents3.CheckBox { text: "Columns"; checked: backend.cycleColumns; onCheckedChanged: backend.cycleColumns = checked }
-                            PlasmaComponents3.CheckBox { text: "Master"; checked: backend.cycleMaster; onCheckedChanged: backend.cycleMaster = checked }
-                            PlasmaComponents3.CheckBox { text: "Floating"; checked: backend.cycleFloating; onCheckedChanged: backend.cycleFloating = checked }
+                            PlasmaComponents3.CheckBox { text: "Dwindle"; checked: backend.cycleDwindle; onToggled: backend.cycleDwindle = checked }
+                            PlasmaComponents3.CheckBox { text: "Columns"; checked: backend.cycleColumns; onToggled: backend.cycleColumns = checked }
+                            PlasmaComponents3.CheckBox { text: "Master"; checked: backend.cycleMaster; onToggled: backend.cycleMaster = checked }
+                            PlasmaComponents3.CheckBox { text: "Floating"; checked: backend.cycleFloating; onToggled: backend.cycleFloating = checked }
                         }
 
                         Kirigami.Separator { Layout.fillWidth: true }
@@ -152,8 +144,8 @@ QQC2.ApplicationWindow {
                             spacing: 5
                             PlasmaComponents3.Label { text: "Global Padding (All Directions):" }
                             RowLayout {
-                                PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.globalPadding; onMoved: backend.globalPadding = value; Layout.fillWidth: true }
-                                PlasmaComponents3.SpinBox { from: 0; to: 100; stepSize: 1; value: backend.globalPadding; onValueChanged: backend.globalPadding = value }
+                                PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.globalPadding; onMoved: backend.globalPadding = value; Layout.fillWidth: true }
+                                PlasmaComponents3.SpinBox { from: 0; to: 200; stepSize: 1; value: backend.globalPadding; onValueModified: backend.globalPadding = value }
                             }
                         }
 
@@ -164,13 +156,13 @@ QQC2.ApplicationWindow {
                             spacing: 5
                             PlasmaComponents3.Label { text: "Outer Gaps (Screen Edge):" }
                             RowLayout {
-                                PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.simpleOuterGap; onMoved: backend.simpleOuterGap = value; Layout.fillWidth: true }
-                                PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.simpleOuterGap; onValueChanged: backend.simpleOuterGap = value }
+                                PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.simpleOuterGap; onMoved: backend.simpleOuterGap = value; Layout.fillWidth: true }
+                                PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.simpleOuterGap; onValueModified: backend.simpleOuterGap = value }
                             }
                             PlasmaComponents3.Label { text: "Inner Gaps (Between Windows):" }
                             RowLayout {
-                                PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.simpleInnerGap; onMoved: backend.simpleInnerGap = value; Layout.fillWidth: true }
-                                PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.simpleInnerGap; onValueChanged: backend.simpleInnerGap = value }
+                                PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.simpleInnerGap; onMoved: backend.simpleInnerGap = value; Layout.fillWidth: true }
+                                PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.simpleInnerGap; onValueModified: backend.simpleInnerGap = value }
                             }
                         }
                         
@@ -180,36 +172,36 @@ QQC2.ApplicationWindow {
                             visible: backend.gapMode === 2
                             spacing: 2
                             PlasmaComponents3.Label { text: "Outer Gap - Top:" }
-                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.customOuterTop; onMoved: backend.customOuterTop = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.customOuterTop; onValueChanged: backend.customOuterTop = value } }
+                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.customOuterTop; onMoved: backend.customOuterTop = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.customOuterTop; onValueModified: backend.customOuterTop = value } }
                             PlasmaComponents3.Label { text: "Outer Gap - Bottom:" }
-                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.customOuterBottom; onMoved: backend.customOuterBottom = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.customOuterBottom; onValueChanged: backend.customOuterBottom = value } }
+                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.customOuterBottom; onMoved: backend.customOuterBottom = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.customOuterBottom; onValueModified: backend.customOuterBottom = value } }
                             PlasmaComponents3.Label { text: "Outer Gap - Left:" }
-                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.customOuterLeft; onMoved: backend.customOuterLeft = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.customOuterLeft; onValueChanged: backend.customOuterLeft = value } }
+                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.customOuterLeft; onMoved: backend.customOuterLeft = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.customOuterLeft; onValueModified: backend.customOuterLeft = value } }
                             PlasmaComponents3.Label { text: "Outer Gap - Right:" }
-                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.customOuterRight; onMoved: backend.customOuterRight = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.customOuterRight; onValueChanged: backend.customOuterRight = value } }
+                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.customOuterRight; onMoved: backend.customOuterRight = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.customOuterRight; onValueModified: backend.customOuterRight = value } }
                             PlasmaComponents3.Label { text: "Inner Gap - Vertical:" }
-                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.customInnerVert; onMoved: backend.customInnerVert = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.customInnerVert; onValueChanged: backend.customInnerVert = value } }
+                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.customInnerVert; onMoved: backend.customInnerVert = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.customInnerVert; onValueModified: backend.customInnerVert = value } }
                             PlasmaComponents3.Label { text: "Inner Gap - Horizontal:" }
-                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 100; stepSize: 1; value: backend.customInnerHoriz; onMoved: backend.customInnerHoriz = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 100; value: backend.customInnerHoriz; onValueChanged: backend.customInnerHoriz = value } }
+                            RowLayout { PlasmaComponents3.Slider { from: 0; to: 200; stepSize: 1; value: backend.customInnerHoriz; onMoved: backend.customInnerHoriz = value; Layout.fillWidth: true } PlasmaComponents3.SpinBox { from: 0; to: 200; value: backend.customInnerHoriz; onValueModified: backend.customInnerHoriz = value } }
                         }
                         
                         Kirigami.Separator { Layout.fillWidth: true }
                         PlasmaComponents3.Label { text: "<h3>Movement & Animation</h3>"; textFormat: Text.RichText }
                         RowLayout {
                             PlasmaComponents3.Label { text: "Close Retile Delay (ms):" }
-                            PlasmaComponents3.SpinBox { from: 0; to: 1000; stepSize: 10; value: backend.animationSpeed; onValueChanged: backend.animationSpeed = value }
+                            PlasmaComponents3.SpinBox { from: 0; to: 2000; stepSize: 10; value: backend.animationDuration; onValueModified: backend.animationDuration = value }
                         }
                         RowLayout {
                             PlasmaComponents3.Label { text: "Launch Delay (ms):" }
-                            PlasmaComponents3.SpinBox { from: 0; to: 1000; stepSize: 10; value: backend.morphingLaunchDelay; onValueChanged: backend.morphingLaunchDelay = value }
+                            PlasmaComponents3.SpinBox { from: 0; to: 2000; stepSize: 10; value: backend.morphingLaunchDelay; onValueModified: backend.morphingLaunchDelay = value }
                         }
                         RowLayout {
                             PlasmaComponents3.Label { text: "Resize Step (px):" }
-                            PlasmaComponents3.SpinBox { from: 10; to: 200; stepSize: 10; value: backend.resizeStep; onValueChanged: backend.resizeStep = value }
+                            PlasmaComponents3.SpinBox { from: 0; to: 500; stepSize: 10; value: backend.resizeStep; onValueModified: backend.resizeStep = value }
                         }
                         RowLayout {
                             PlasmaComponents3.Label { text: "Move Step (px):" }
-                            PlasmaComponents3.SpinBox { from: 10; to: 200; stepSize: 10; value: backend.moveStep; onValueChanged: backend.moveStep = value }
+                            PlasmaComponents3.SpinBox { from: 0; to: 500; stepSize: 10; value: backend.moveStep; onValueModified: backend.moveStep = value }
                         }
                         RowLayout {
                             PlasmaComponents3.Label { text: "Drag & Drop Action:" }
@@ -227,10 +219,10 @@ QQC2.ApplicationWindow {
                             columnSpacing: 10
 
                             PlasmaComponents3.Label { text: "Max Retries (Ticks):" }
-                            PlasmaComponents3.SpinBox { from: 1; to: 100; stepSize: 1; value: backend.watchdogMaxRetries; onValueChanged: backend.watchdogMaxRetries = value }
+                            PlasmaComponents3.SpinBox { from: 1; to: 100; stepSize: 1; value: backend.watchdogMaxRetries; onValueModified: backend.watchdogMaxRetries = value }
 
                             PlasmaComponents3.Label { text: "Retry Delay (ms):" }
-                            PlasmaComponents3.SpinBox { from: 10; to: 1000; stepSize: 10; value: backend.watchdogRetryDelayMs; onValueChanged: backend.watchdogRetryDelayMs = value }
+                            PlasmaComponents3.SpinBox { from: 0; to: 1000; stepSize: 10; value: backend.watchdogRetryDelayMs; onValueModified: backend.watchdogRetryDelayMs = value }
                         }
                         
                         PlasmaComponents3.Label { text: "<h3>Floating Layout</h3>"; textFormat: Text.RichText }
@@ -240,7 +232,7 @@ QQC2.ApplicationWindow {
                             columnSpacing: 10
 
                             PlasmaComponents3.Label { text: "Cascade Offset (px):" }
-                            PlasmaComponents3.SpinBox { from: 0; to: 200; stepSize: 1; value: backend.floatingCascadeOffset; onValueChanged: backend.floatingCascadeOffset = value }
+                            PlasmaComponents3.SpinBox { from: 0; to: 200; stepSize: 1; value: backend.floatingCascadeOffset; onValueModified: backend.floatingCascadeOffset = value }
                         }
                         
                         Kirigami.Separator { Layout.fillWidth: true }
@@ -279,17 +271,17 @@ QQC2.ApplicationWindow {
                         RowLayout {
                             visible: backend.niriSizingMode === 2
                             PlasmaComponents3.Label { text: "Width (1 Window %):" }
-                            PlasmaComponents3.SpinBox { from: 10; to: 100; value: backend.niriWidthOne; onValueChanged: backend.niriWidthOne = value }
+                            PlasmaComponents3.SpinBox { from: 10; to: 100; value: backend.niriWidthOne; onValueModified: backend.niriWidthOne = value }
                         }
                         RowLayout {
                             visible: backend.niriSizingMode === 2
                             PlasmaComponents3.Label { text: "Width (2 Windows %):" }
-                            PlasmaComponents3.SpinBox { from: 10; to: 100; value: backend.niriWidthTwo; onValueChanged: backend.niriWidthTwo = value }
+                            PlasmaComponents3.SpinBox { from: 10; to: 100; value: backend.niriWidthTwo; onValueModified: backend.niriWidthTwo = value }
                         }
                         RowLayout {
                             visible: backend.niriSizingMode === 2
                             PlasmaComponents3.Label { text: "Width (3+ Windows %):" }
-                            PlasmaComponents3.SpinBox { from: 10; to: 100; value: backend.niriWidthThree; onValueChanged: backend.niriWidthThree = value }
+                            PlasmaComponents3.SpinBox { from: 10; to: 100; value: backend.niriWidthThree; onValueModified: backend.niriWidthThree = value }
                         }
                         
                         Item { Layout.fillHeight: true } // Spacer
@@ -307,7 +299,7 @@ QQC2.ApplicationWindow {
                     PlasmaComponents3.CheckBox {
                         text: "Enable Regex Overrides"
                         checked: backend.useRegexOverrides
-                        onCheckedChanged: backend.useRegexOverrides = checked
+                        onToggled: backend.useRegexOverrides = checked
                     }
                     
                     PlasmaComponents3.Label { text: "<b>Ignored Window Classes (comma separated):</b>"; textFormat: Text.RichText }
@@ -316,7 +308,7 @@ QQC2.ApplicationWindow {
                         Layout.preferredHeight: 120
                         text: backend.ignoreClasses
                         wrapMode: TextEdit.Wrap
-                        onTextChanged: backend.ignoreClasses = text
+                        onTextChanged: if (activeFocus) backend.ignoreClasses = text
                     }
                     
                     PlasmaComponents3.Label { text: "<b>Ignored Window Titles (comma separated):</b>"; textFormat: Text.RichText }
@@ -325,7 +317,7 @@ QQC2.ApplicationWindow {
                         Layout.preferredHeight: 120
                         text: backend.ignoreTitles
                         wrapMode: TextEdit.Wrap
-                        onTextChanged: backend.ignoreTitles = text
+                        onTextChanged: if (activeFocus) backend.ignoreTitles = text
                     }
                     
                     Item { Layout.fillHeight: true }
@@ -344,9 +336,9 @@ QQC2.ApplicationWindow {
                         spacing: 15
                         
                         PlasmaComponents3.Label { text: "<h3>Hilbert-OSD Daemon</h3>"; textFormat: Text.RichText }
-                        PlasmaComponents3.CheckBox { text: "Enable Rotating File Logger"; checked: backend.osdLogging; onCheckedChanged: backend.osdLogging = checked }
-                        PlasmaComponents3.CheckBox { text: "Enable Crash Interception Toasts"; checked: backend.osdCrashAlerts; onCheckedChanged: backend.osdCrashAlerts = checked }
-                        PlasmaComponents3.CheckBox { text: "Enable Liveness Auto-Revive"; checked: backend.osdWatchdog; onCheckedChanged: backend.osdWatchdog = checked }
+                        PlasmaComponents3.CheckBox { text: "Enable Rotating File Logger"; checked: backend.osdLogging; onToggled: backend.osdLogging = checked }
+                        PlasmaComponents3.CheckBox { text: "Enable Crash Interception Toasts"; checked: backend.osdCrashAlerts; onToggled: backend.osdCrashAlerts = checked }
+                        PlasmaComponents3.CheckBox { text: "Enable Liveness Auto-Revive"; checked: backend.osdWatchdog; onToggled: backend.osdWatchdog = checked }
                         
                         RowLayout {
                             PlasmaComponents3.Label { text: "Notification Style:" }
@@ -370,8 +362,8 @@ QQC2.ApplicationWindow {
                             Layout.preferredHeight: 100
                             text: backend.customShortcuts
                             wrapMode: TextEdit.Wrap
-                            placeholderText: "# bind = \"Shortcut name\", \"Action\", \"Message\""
-                            onTextChanged: backend.customShortcuts = text
+                            placeholderText: "One shortcut per line, for example:  bind = Dwindle Layout, set_layout dwindle"
+                            onTextChanged: if (activeFocus) backend.customShortcuts = text
                         }
                         
                         Kirigami.Separator { Layout.fillWidth: true }
@@ -443,7 +435,7 @@ QQC2.ApplicationWindow {
                             RowLayout {
                                 Kirigami.FormData.label: "Hilbert Smooth Animations:"
                                 PlasmaComponents3.Label {
-                                    text: (backend.sysHilbertAnimations && !backend.sysGeometryChange) ? "Optimized: Full compatibility" : (backend.sysGeometryChange ? "Conflicting: Built-in Geometry Change is enabled" : "Disabled: hilbert_animations not enabled")
+                                    text: (backend.sysHilbertAnimations && !backend.sysGeometryChange) ? "Optimized: Full compatibility" : (backend.sysGeometryChange ? "Conflicting: Geometry Change is enabled" : "Disabled: hilbert_animations not enabled")
                                     color: (backend.sysHilbertAnimations && !backend.sysGeometryChange) ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.negativeTextColor
                                 }
                                 Kirigami.Icon {
@@ -451,7 +443,7 @@ QQC2.ApplicationWindow {
                                     width: 16; height: 16
                                     MouseArea {
                                         anchors.fill: parent; hoverEnabled: true
-                                        PlasmaComponents3.ToolTip.text: "Hilbert ships its own hilbert_animations effect for zero-flash tiled pop-in and smooth glides. Built-in kwin4_effect_geometry_change should remain disabled to avoid double animations."
+                                        PlasmaComponents3.ToolTip.text: "Hilbert ships its own hilbert_animations effect for zero-flash tiled pop-in and smooth glides. If you installed the Geometry Change effect (kwin4_effect_geometry_change), keep it disabled to avoid double animations."
                                         PlasmaComponents3.ToolTip.visible: containsMouse
                                     }
                                 }

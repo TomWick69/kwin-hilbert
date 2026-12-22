@@ -11,7 +11,6 @@
  */
 
 import { WorkspaceUtils } from "../script/utils/WorkspaceUtils.js";
-import { Logger } from "../script/core/Logger.js";
 
 export class DBusBridge {
     /**
@@ -24,160 +23,51 @@ export class DBusBridge {
     }
 
     registerDefaultActions() {
-        const isPaused = () => !!(this.engine && this.engine.isPaused);
-
-        // Toggle floating state of currently active window
-        this.registerAction("toggle_floating", () => {
-            if (isPaused()) return;
-            const activeWin = workspace.activeWindow;
-            if (!activeWin || !activeWin.normalWindow) return;
-            const res = this.engine.registry && typeof this.engine.registry.toggleFloating === "function" ?
-                this.engine.registry.toggleFloating(activeWin) : null;
-            if (res) {
-                const output = activeWin.output || workspace.activeScreen || workspace.screens[0];
-                if (output && typeof this.engine.retileScreen === "function") {
-                    this.engine.retileScreen(output);
-                }
-            }
-        });
-
-        // Toggle maximize / restore on currently focused window
-        this.registerAction("toggle_maximize", () => {
-            if (isPaused()) return;
-            if (this.engine && typeof this.engine.toggleMaximize === "function") {
-                this.engine.toggleMaximize();
-            }
-        });
-
-        // Cycle layout on current screen output
-        this.registerAction("cycle_layout", () => {
-            if (isPaused()) return;
-            if (this.engine && typeof this.engine.cycleLayout === "function") {
-                this.engine.cycleLayout();
-            }
-        });
-
-        // Toggle Per-Desktop Isolation mode (migrating active layouts/trees/grids cleanly)
-        this.registerAction("toggle_desktop_isolation", () => {
-            if (isPaused()) return;
-            if (this.engine && typeof this.engine.toggleDesktopIsolation === "function") {
-                this.engine.toggleDesktopIsolation();
-            } else {
-                WorkspaceUtils.perDesktopIsolation = !WorkspaceUtils.perDesktopIsolation;
-                if (this.engine && typeof this.engine.retileAll === "function") {
-                    this.engine.retileAll();
-                }
-            }
-        });
-
-        // Promote active window to master position
-        this.registerAction("promote_master", () => {
-            if (isPaused()) return;
-            if (this.engine && typeof this.engine.promoteMaster === "function") {
-                this.engine.promoteMaster();
-            }
-        });
-
-        // Directional Focus (strict monitor/desktop boundary enforcement and tie-breaking)
-        this.registerAction("focus_left", () => { if (this.engine && this.engine.directionalEngine) this.engine.directionalEngine.focusDirection("left"); });
-        this.registerAction("focus_right", () => { if (this.engine && this.engine.directionalEngine) this.engine.directionalEngine.focusDirection("right"); });
-        this.registerAction("focus_up", () => { if (this.engine && this.engine.directionalEngine) this.engine.directionalEngine.focusDirection("up"); });
-        this.registerAction("focus_down", () => { if (this.engine && this.engine.directionalEngine) this.engine.directionalEngine.focusDirection("down"); });
-
-        // Layout Custom Actions Dispatcher (Niri Consume/Expel & Scroll)
-        const dispatchCustom = (action) => {
-            if (isPaused()) return;
-            const activeWin = workspace.activeWindow;
-            const output = activeWin ? (activeWin.output || workspace.activeScreen || workspace.screens[0]) : (workspace.activeScreen || workspace.screens[0]);
-            if (this.engine && this.engine.layoutManager && typeof WorkspaceUtils !== "undefined") {
-                const surfaceId = WorkspaceUtils.computeSurfaceId(output, workspace.currentDesktop);
-                const activeLayout = this.engine.layoutManager.getActiveLayout(surfaceId);
-                if (activeLayout && typeof activeLayout.handleCustomAction === "function") {
-                    if (activeLayout.handleCustomAction(action, activeWin, output)) {
-                        if (typeof this.engine.retileScreen === "function") this.engine.retileScreen(output);
-                    }
-                }
-            }
+        const engine = this.engine;
+        const simple = {
+            toggle_floating: () => engine.toggleFloating(),
+            toggle_maximize: () => engine.toggleMaximize(),
+            cycle_layout: () => engine.cycleLayout(),
+            set_layout: (layoutId) => engine.setLayout(layoutId),
+            toggle_desktop_isolation: () => engine.toggleDesktopIsolation(),
+            promote_master: () => engine.promoteMaster(),
+            togglesplit: () => engine.toggleSplitDirection(),
+            pseudotile: () => engine.togglePseudoTile(),
+            increase_width: () => engine.resizeActiveWindow("right"),
+            decrease_width: () => engine.resizeActiveWindow("left"),
+            increase_height: () => engine.resizeActiveWindow("down"),
+            decrease_height: () => engine.resizeActiveWindow("up"),
+            toggle_pause: () => engine.togglePause(),
+            reload_config: () => engine.reloadConfiguration(),
+            dump_logs: () => print("[Hilbert] Scripts cannot write files. Read the log with: journalctl --user -b | grep Hilbert")
         };
-        this.registerAction("consume_left", () => dispatchCustom("consume_left"));
-        this.registerAction("consume_right", () => dispatchCustom("consume_right"));
-        this.registerAction("consume_into_column", () => dispatchCustom("consume_into_column"));
-        this.registerAction("scroll_left", () => dispatchCustom("scroll_left"));
-        this.registerAction("scroll_right", () => dispatchCustom("scroll_right"));
+        Object.keys(simple).forEach((action) => this.registerAction(action, simple[action]));
 
-        // Directional Move / Swap
-        this.registerAction("move_left", () => { if (!isPaused() && this.engine && this.engine.directionalEngine) this.engine.directionalEngine.moveDirection("left"); });
-        this.registerAction("move_right", () => { if (!isPaused() && this.engine && this.engine.directionalEngine) this.engine.directionalEngine.moveDirection("right"); });
-        this.registerAction("move_up", () => { if (!isPaused() && this.engine && this.engine.directionalEngine) this.engine.directionalEngine.moveDirection("up"); });
-        this.registerAction("move_down", () => { if (!isPaused() && this.engine && this.engine.directionalEngine) this.engine.directionalEngine.moveDirection("down"); });
-
-        this.registerAction("togglesplit", () => { if (!isPaused() && this.engine && typeof this.engine.toggleSplitDirection === "function") this.engine.toggleSplitDirection(); });
-        this.registerAction("pseudotile", () => { if (!isPaused() && this.engine && typeof this.engine.togglePseudoTile === "function") this.engine.togglePseudoTile(); });
-        this.registerAction("increase_width", () => { if (!isPaused() && this.engine && typeof this.engine.resizeActiveWindow === "function") this.engine.resizeActiveWindow("right"); });
-        this.registerAction("decrease_width", () => { if (!isPaused() && this.engine && typeof this.engine.resizeActiveWindow === "function") this.engine.resizeActiveWindow("left"); });
-        this.registerAction("increase_height", () => { if (!isPaused() && this.engine && typeof this.engine.resizeActiveWindow === "function") this.engine.resizeActiveWindow("down"); });
-        this.registerAction("decrease_height", () => { if (!isPaused() && this.engine && typeof this.engine.resizeActiveWindow === "function") this.engine.resizeActiveWindow("up"); });
-
-        this.registerAction("toggle_pause", () => {
-            if (this.engine) {
-                this.engine.isPaused = !this.engine.isPaused;
-                if (!this.engine.isPaused) {
-                    if (typeof this.engine.forceRetileImmediate === "function") {
-                        this.engine.forceRetileImmediate();
-                    } else if (typeof this.engine.retileAllScreens === "function") {
-                        this.engine.retileAllScreens();
-                    }
-                }
-            }
+        ["left", "right", "up", "down"].forEach((dir) => {
+            this.registerAction("focus_" + dir, () => engine.directionalEngine.focusDirection(dir));
+            this.registerAction("move_" + dir, () => engine.directionalEngine.moveDirection(dir));
         });
 
-        // Explicitly set layout for current screen
-        this.registerAction("set_layout", (layoutId) => {
-            if (isPaused()) return;
-            const activeWin = workspace.activeWindow;
-            const output = (activeWin && activeWin.output) ? activeWin.output : (workspace.activeScreen || workspace.screens[0]);
-            const currentDesktop = workspace.currentDesktop;
-            if (!output || !layoutId) return;
-            const surfaceId = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
-            this.engine.layoutManager.setActiveLayoutId(surfaceId, layoutId, output, currentDesktop);
-            this.engine.retileSurface(output, currentDesktop);
+        // Actions that only some layouts know (Niri consume/expel and scroll)
+        ["consume_left", "consume_right", "consume_into_column", "scroll_left", "scroll_right"].forEach((action) => {
+            this.registerAction(action, () => {
+                if (engine.isPaused) return;
+                const window = workspace.activeWindow;
+                const output = WorkspaceUtils.getWindowOutput(window);
+                const layout = engine.layoutManager.getActiveLayout(WorkspaceUtils.getCurrentSurfaceId(output));
+                if (layout.handleCustomAction(action, window, output)) engine.retileScreen(output);
+            });
         });
 
         // Adjust gap padding live across all gap tiers (Unified, Simple, and Custom)
-        this.registerAction("set_padding", (paddingVal) => {
-            if (isPaused()) return;
-            const rawPad = Number(paddingVal);
-            if (isNaN(rawPad) || !isFinite(rawPad)) return;
-            const pad = Math.max(0, Math.round(rawPad));
-            const gen = this.engine.configManager.config.general;
-            gen.padding = pad;
-            if (!gen.gaps) gen.gaps = {};
-            gen.gaps.globalPadding = pad;
-            gen.gaps.simpleOuterGap = pad;
-            gen.gaps.simpleInnerGap = pad;
-            gen.gaps.customOuterTop = pad;
-            gen.gaps.customOuterBottom = pad;
-            gen.gaps.customOuterLeft = pad;
-            gen.gaps.customOuterRight = pad;
-            gen.gaps.customInnerVert = pad;
-            gen.gaps.customInnerHoriz = pad;
-            if (typeof this.engine.configManager._rebuildGapsCache === "function") {
-                this.engine.configManager._rebuildGapsCache();
+        this.registerAction("set_padding", (value) => {
+            const padding = Math.round(Number(value));
+            if (value === "" || !isFinite(padding) || padding < 0) {
+                print(`[DBusBridge] set_padding needs a number of pixels, got '${value}'`);
+                return;
             }
-            this.engine.retileAllScreens();
-        });
-
-        // Reload configuration from disk/storage
-        this.registerAction("reload_config", () => {
-            print("[DBusBridge] Reloading configuration...");
-            this.engine.reloadConfiguration(true);
-        });
-
-        // Dump in-memory ring buffer logs
-        this.registerAction("dump_logs", () => {
-            if (typeof Logger !== "undefined") {
-                Logger.dumpToFile();
-            }
+            engine.configManager.setPadding(padding);
+            engine.retileAll();
         });
     }
 

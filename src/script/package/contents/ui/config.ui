@@ -339,9 +339,11 @@
       <attribute name="title"><string>Advanced</string></attribute>
       <layout class="QVBoxLayout" name="verticalLayoutAdvanced">
        <item><widget class="QLabel" name="titleAdvancedShortcuts"><property name="text"><string>&lt;h2&gt;&lt;b&gt;Custom Shortcuts&lt;/b&gt;&lt;/h2&gt;</string></property></widget></item>
+       <item><widget class="QLabel" name="labelCustomShortcuts"><property name="text"><string>One shortcut per line, for example:  bind = Dwindle Layout, set_layout dwindle&lt;br/&gt;Then assign the keys in System Settings → Keyboard → Shortcuts → KWin.</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
        <item><widget class="QPlainTextEdit" name="kcfg_customShortcuts"/></item>
        <item><widget class="QLabel" name="titleAdvancedLogs"><property name="text"><string>&lt;h2&gt;&lt;b&gt;Diagnostics &amp; Logs&lt;/b&gt;&lt;/h2&gt;</string></property></widget></item>
-       <item><widget class="QPlainTextEdit" name="kcfg_lastLogSummary"><property name="readOnly"><bool>true</bool></property></widget></item>
+       <item><widget class="QLabel" name="labelLogs"><property name="text"><string>The log is in ~/.config/hilbert/hilbert.log while hilbert-osd is running, and in the tray's settings window. To follow it live, run:&lt;br/&gt;&lt;tt&gt;journalctl --user -f -u plasma-kwin_wayland | grep Hilbert&lt;/tt&gt;</string></property><property name="wordWrap"><bool>true</bool></property><property name="textInteractionFlags"><set>Qt::TextSelectableByKeyboard|Qt::TextSelectableByMouse</set></property></widget></item>
+       <item><spacer name="verticalSpacerAdvanced"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>40</height></size></property></spacer></item>
       </layout>
      </widget>
 

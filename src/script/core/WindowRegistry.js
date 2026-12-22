@@ -6,219 +6,158 @@
  * ============================================================================
  * Hilbert: Centralized Window Registry & State Manager
  * ============================================================================
- * Authoritative source of truth for all windows managed by Hilbert.
- * Tracks explicit state ("tiled", "floating", "ignored"), floating geometry,
- * and user overrides (such as Meta+Shift+F toggles).
+ * Authoritative source of truth for all windows managed by Hilbert: their state,
+ * their floating geometry, and the one window order shared by all layouts.
+ *
+ * Entry: {
+ *   state:            "tiled", "floating" or "ignored". A tiled window can be out of the grid
+ *                     for a while (see WindowFilter), and then gets its old place back.
+ *   ruleAction:       last result of the window rules: "tile", "float" or "ignore"
+ *   userOverridden:   true once the user floated or tiled the window by hand
+ *   floatingGeometry: { x, y, width, height, placed }, where placed means that the window
+ *                     really was floating there, rather than only having opened there
+ *   homeOutput:       name of the monitor the window belongs to
+ * }
  */
 
 import { WorkspaceUtils } from "../utils/WorkspaceUtils.js";
 import { TileNodeUtils } from "../utils/TileNodeUtils.js";
 import { GeometryUtils } from "../utils/GeometryUtils.js";
-import { Logger } from "./Logger.js";
+
+const STATE_FOR_ACTION = { tile: "tiled", float: "floating", ignore: "ignored" };
 
 export function WindowRegistry(engine) {
     this.engine = engine;
-    this.windows = new Map();
-    this.nextAbsoluteOrder = 1;
+    this.windows = new Map(); // window -> entry
+    this.order = []; // Every registered window, in layout order
     this.lastActiveWindow = null;
     this.previousActiveWindow = null;
 }
 
-WindowRegistry.prototype.register = function(window, state = "tiled") {
-    if (!window) return null;
-
+/**
+ * Starts tracking a window.
+ * @param {KWin.Window} window
+ * @param {"tile"|"float"|"ignore"} action Result of the window rules
+ */
+WindowRegistry.prototype.register = function(window, action) {
     let entry = this.windows.get(window);
-    if (!entry) {
-        const cls = window.resourceClass || window.resourceName || "";
-        const caption = window.caption || "";
-        let floatingGeometry = null;
-        try {
-            if (window.frameGeometry && window.frameGeometry.width > 0) {
-                floatingGeometry = {
-                    x: window.frameGeometry.x,
-                    y: window.frameGeometry.y,
-                    width: window.frameGeometry.width,
-                    height: window.frameGeometry.height
-                };
-            }
-        } catch (e) {}
+    if (entry) return entry;
 
-        const creationOrder = this.nextAbsoluteOrder++;
-        let layoutPos = creationOrder * 10;
-
-        if (state === "tiled") {
-            try {
-                if (this.engine && this.engine.configManager) {
-                    const gen = typeof this.engine.configManager.getGeneralSettings === "function" ? this.engine.configManager.getGeneralSettings() : {};
-                    const placement = typeof gen.windowSpawnPlacement === "number" ? gen.windowSpawnPlacement : 1;
-
-                    if (placement === 0) { // 0 = Start
-                        let minPos = Infinity;
-                        for (const e of this.windows.values()) {
-                            if (e && e.state === "tiled" && typeof e.layoutPosition === "number" && e.layoutPosition < minPos) {
-                                minPos = e.layoutPosition;
-                            }
-                        }
-                        layoutPos = (minPos === Infinity) ? 0 : (minPos - 10);
-                    } else if (placement === 1) { // 1 = End
-                        let maxPos = -Infinity;
-                        for (const e of this.windows.values()) {
-                            if (e && e.state === "tiled" && typeof e.layoutPosition === "number" && e.layoutPosition > maxPos) {
-                                maxPos = e.layoutPosition;
-                            }
-                        }
-                        layoutPos = (maxPos === -Infinity) ? (creationOrder * 10) : Math.max(creationOrder * 10, maxPos + 10);
-                    } else if (typeof workspace !== "undefined" && (workspace.activeWindow || this.previousActiveWindow)) {
-                        const tiledWins = [];
-                        for (const [w, e] of this.windows.entries()) {
-                            if (e && e.state === "tiled") tiledWins.push(w);
-                        }
-                        const sortedWindows = this.sortWindows(tiledWins);
-                        let referenceWindow = workspace.activeWindow;
-                        if (referenceWindow === window && this.previousActiveWindow) {
-                            referenceWindow = this.previousActiveWindow;
-                        }
-                        const activeIndex = sortedWindows.indexOf(referenceWindow);
-                        if (activeIndex !== -1) {
-                            const insertIndex = (placement === 2) ? activeIndex : (activeIndex + 1);
-                            sortedWindows.splice(insertIndex, 0, window);
-                            for (let i = 0; i < sortedWindows.length; i++) {
-                                if (sortedWindows[i] === window) {
-                                    layoutPos = i * 10;
-                                } else {
-                                    const e = this.windows.get(sortedWindows[i]);
-                                    if (e) e.layoutPosition = i * 10;
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (e) {
-                print("[Hilbert WindowRegistry] Error applying spawn placement: " + e);
-            }
-        }
-        entry = {
-            window: window,
-            id: window.internalId || (cls + "_" + creationOrder),
-            resourceClass: cls,
-            caption: caption,
-            state: state,
-            floatingGeometry: floatingGeometry,
-            userOverridden: false,
-            absoluteOrder: creationOrder,
-            layoutPosition: layoutPos
-        };
-        this.windows.set(window, entry);
-    } else if (!entry.userOverridden) {
-        entry.state = state;
-        if (window.resourceClass || window.resourceName) {
-            entry.resourceClass = window.resourceClass || window.resourceName;
-        }
-        if (window.caption) {
-            entry.caption = window.caption;
-        }
-    }
+    const fg = window.frameGeometry;
+    entry = {
+        state: STATE_FOR_ACTION[action],
+        ruleAction: action,
+        userOverridden: false,
+        floatingGeometry: fg ? { x: fg.x, y: fg.y, width: fg.width, height: fg.height, placed: false } : null,
+        homeOutput: window.output ? window.output.name : ""
+    };
+    this.order.splice(entry.state === "tiled" ? this._getSpawnIndex(window) : this.order.length, 0, window);
+    this.windows.set(window, entry);
     return entry;
 };
 
+/** Index in the window order for a new window, following the "New Window Placement" setting. */
+WindowRegistry.prototype._getSpawnIndex = function(window) {
+    const end = this.order.length;
+    if (this.engine._isInitializing) return end;
+    const placement = this.engine.configManager.getGeneralSettings().windowSpawnPlacement;
+    if (placement === 0) return 0; // Start
+    if (placement === 1) return end; // End
+
+    // 2 = left of active, 3 = right of active. A launcher often has the focus while an app opens,
+    // so fall back to the tiled windows that had it before.
+    const candidates = [workspace.activeWindow, this.lastActiveWindow, this.previousActiveWindow];
+    for (let i = 0; i < candidates.length; i++) {
+        if (candidates[i] !== window && this.getState(candidates[i]) === "tiled") {
+            return this.order.indexOf(candidates[i]) + (placement === 3 ? 1 : 0);
+        }
+    }
+    return end;
+};
+
 WindowRegistry.prototype.unregister = function(window) {
-    if (!window) return;
     if (this.lastActiveWindow === window) {
-        this.lastActiveWindow = this.previousActiveWindow || null;
+        this.lastActiveWindow = this.previousActiveWindow;
         this.previousActiveWindow = null;
     } else if (this.previousActiveWindow === window) {
         this.previousActiveWindow = null;
     }
+    const index = this.order.indexOf(window);
+    if (index !== -1) this.order.splice(index, 1);
     this.windows.delete(window);
 };
 
+WindowRegistry.prototype.getEntry = function(window) {
+    return (window && this.windows.get(window)) || null;
+};
+
 WindowRegistry.prototype.getState = function(window) {
-    if (!window) return "ignored";
-    const entry = this.windows.get(window);
+    const entry = this.getEntry(window);
     return entry ? entry.state : "ignored";
 };
 
-WindowRegistry.prototype.sortWindows = function(windows, useLayoutPosition = true) {
-    if (!windows || windows.length <= 1) return windows;
-    return windows.slice().sort((a, b) => {
-        const entryA = this.getEntry(a);
-        const entryB = this.getEntry(b);
-        const orderA = entryA ? (useLayoutPosition && typeof entryA.layoutPosition === "number" ? entryA.layoutPosition : entryA.absoluteOrder) : 999999;
-        const orderB = entryB ? (useLayoutPosition && typeof entryB.layoutPosition === "number" ? entryB.layoutPosition : entryB.absoluteOrder) : 999999;
-        if (orderA !== orderB) return orderA - orderB;
-        const absA = entryA && typeof entryA.absoluteOrder === "number" ? entryA.absoluteOrder : 999999;
-        const absB = entryB && typeof entryB.absoluteOrder === "number" ? entryB.absoluteOrder : 999999;
-        return absA - absB;
-    });
+WindowRegistry.prototype.noteActivated = function(window) {
+    if (this.lastActiveWindow === window) return;
+    this.previousActiveWindow = this.lastActiveWindow;
+    this.lastActiveWindow = window;
 };
 
-WindowRegistry.prototype.getEntry = function(window) {
-    if (!window) return null;
-    return this.windows.get(window) || null;
+// --- Window order ---
+
+/** Returns the given windows in layout order. */
+WindowRegistry.prototype.sortWindows = function(windows) {
+    if (windows.length < 2) return windows;
+    const wanted = new Set(windows);
+    return this.order.filter((window) => wanted.has(window));
 };
 
-WindowRegistry.prototype.setState = function(window, newState, userOverridden = false) {
-    let entry = this.windows.get(window);
-    if (!entry) {
-        entry = this.register(window, newState);
-    } else {
-        entry.state = newState;
-    }
-    if (newState !== "tiled" && window) {
-        delete window._hilbertCellRect;
-        delete window._hilbertPseudo;
-        delete window._hilbertPseudoSize;
-    }
-    if (userOverridden && entry) {
-        entry.userOverridden = true;
-    }
+/** Puts these windows in the given order among themselves. All other windows keep their position. */
+WindowRegistry.prototype.applyOrder = function(windows) {
+    const wanted = new Set(windows);
+    let next = 0;
+    this.order = this.order.map((window) => (wanted.has(window) ? windows[next++] : window));
 };
 
-WindowRegistry.prototype.toggleFloating = function(window) {
-    if (!window || !window.normalWindow) return null;
+// --- State ---
 
-    let entry = this.windows.get(window);
-    if (!entry) {
-        entry = this.register(window, "tiled");
-    }
+/** Stores where a window is floating, so that floating it again puts it back there. */
+WindowRegistry.prototype.rememberFloatingGeometry = function(window) {
+    const entry = this.getEntry(window);
+    const fg = window.frameGeometry;
+    if (!entry || !fg || window.fullScreen || WorkspaceUtils.isMaximized(window)) return;
+    entry.floatingGeometry = { x: fg.x, y: fg.y, width: fg.width, height: fg.height, placed: true };
+};
 
+/** Takes a window out of its tile and gives it a floating size and position. Does nothing if it is in no tile. */
+WindowRegistry.prototype.releaseFromGrid = function(window, keepGeometry = false) {
+    const layoutId = window._lastHilbertLayout;
+    delete window._lastHilbertLayout;
+    delete window._hilbertCellRect;
+    delete window._hilbertPseudo;
+    delete window._hilbertPseudoSize;
+    if (!layoutId || layoutId === "floating" || window.fullScreen) return;
+    const output = WorkspaceUtils.getWindowOutput(window); // KWin may restore a snapped window on another monitor
+    TileNodeUtils.untileWindow(window, true);
+    if (!keepGeometry) GeometryUtils.centerAndOptimizeFloatingWindow(window, this.getEntry(window).floatingGeometry, output);
+};
+
+/**
+ * Changes the state of a window, and moves it out of its tile if it leaves the grid.
+ * The caller retiles.
+ * @param {KWin.Window} window
+ * @param {"tiled"|"floating"|"ignored"} newState
+ * @param {{byUser: boolean, keepGeometry: boolean}} [options] keepGeometry: leave the window where it is
+ * @returns {boolean} True if the window joined or left the grid
+ */
+WindowRegistry.prototype.setState = function(window, newState, options = null) {
+    const entry = this.getEntry(window);
+    if (!entry) return false;
+    entry.userOverridden = !!(options && options.byUser);
     const oldState = entry.state;
-    const cls = entry.resourceClass || window.resourceClass || window.resourceName || "";
-    const caption = entry.caption || window.caption || "";
+    if (oldState === newState) return false;
 
-    if (oldState === "tiled") {
-        entry.state = "floating";
-        entry.userOverridden = true;
-        delete window._hilbertCellRect;
-        delete window._hilbertPseudo;
-        delete window._hilbertPseudoSize;
-        print(`[Hilbert WindowRegistry] Toggling '${caption}' (class: ${cls}): TILED -> FLOATING`);
-        if (typeof Logger !== "undefined") Logger.info("Registry", `Toggling '${caption}' (${cls}): TILED -> FLOATING`);
-
-        TileNodeUtils.untileWindow(window);
-        try {
-            GeometryUtils.centerAndOptimizeFloatingWindow(window, entry.floatingGeometry);
-        } catch (e) {}
-
-        return { oldState: "tiled", newState: "floating", caption, cls };
-    } else {
-        entry.state = "tiled";
-        entry.userOverridden = true;
-        print(`[Hilbert WindowRegistry] Toggling '${caption}' (class: ${cls}): FLOATING -> TILED`);
-        if (typeof Logger !== "undefined") Logger.info("Registry", `Toggling '${caption}' (${cls}): FLOATING -> TILED`);
-
-        try {
-            if (window.frameGeometry && window.frameGeometry.width > 0) {
-                entry.floatingGeometry = {
-                    x: window.frameGeometry.x,
-                    y: window.frameGeometry.y,
-                    width: window.frameGeometry.width,
-                    height: window.frameGeometry.height
-                };
-            }
-        } catch (e) {}
-
-        this.engine.tileWindow(window);
-        return { oldState: oldState, newState: "tiled", caption, cls };
-    }
+    if (newState === "tiled") this.rememberFloatingGeometry(window);
+    entry.state = newState;
+    if (oldState === "tiled") this.releaseFromGrid(window, !!(options && options.keepGeometry));
+    return oldState === "tiled" || newState === "tiled";
 };

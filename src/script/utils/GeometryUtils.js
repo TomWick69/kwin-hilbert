@@ -150,69 +150,142 @@ GeometryUtils.distributeSizes = function(totalSize, count, gap, weights, minSize
     return { sizes: sizes, gap: effGap };
 };
 
-GeometryUtils.centerAndOptimizeFloatingWindow = function(window, savedGeometry, staggerOffset = 0) {
+/** True if two rectangles differ by at most `position` pixels in x and y and `size` pixels in width and height. */
+GeometryUtils.isNear = function(a, b, position, size) {
+    return Math.abs(a.x - b.x) <= position && Math.abs(a.y - b.y) <= position &&
+        Math.abs(a.width - b.width) <= size && Math.abs(a.height - b.height) <= size;
+};
+
+/** True if `inner` is completely inside `outer`. */
+GeometryUtils.containsRect = function(outer, inner) {
+    return inner.x >= outer.x && inner.y >= outer.y &&
+        inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
+};
+
+/** Smallest width a window accepts, or 0 if it sets none that fits into `limit`. */
+GeometryUtils.getMinWidth = function(window, limit) {
+    if (!window) return 0;
+    const own = window.minSize ? window.minSize.width : 0;
+    const learned = window._hilbertMinEffectiveWidth;
+    let min = 0;
+    if (typeof own === "number" && own > 0 && own <= limit) min = Math.ceil(own);
+    if (typeof learned === "number" && learned > min && learned <= limit) min = Math.ceil(learned);
+    return min;
+};
+
+/** Smallest height a window accepts, or 0 if it sets none that fits into `limit`. */
+GeometryUtils.getMinHeight = function(window, limit) {
+    if (!window) return 0;
+    const own = window.minSize ? window.minSize.height : 0;
+    const learned = window._hilbertMinEffectiveHeight;
+    let min = 0;
+    if (typeof own === "number" && own > 0 && own <= limit) min = Math.ceil(own);
+    if (typeof learned === "number" && learned > min && learned <= limit) min = Math.ceil(learned);
+    return min;
+};
+
+/**
+ * How far each edge of a window moved between two geometries (positive = right or down).
+ * Changes of a few pixels are noise, e.g. a terminal rounding to whole characters.
+ */
+GeometryUtils.getEdgeDeltas = function(before, after) {
+    const settle = (delta) => (Math.abs(delta) > 4 ? delta : 0);
+    return {
+        left: settle(after.x - before.x),
+        top: settle(after.y - before.y),
+        right: settle((after.x + after.width) - (before.x + before.width)),
+        bottom: settle((after.y + after.height) - (before.y + before.height))
+    };
+};
+
+/**
+ * Moves the borders around one item of a stack, in place. Only the neighbour across each border changes.
+ * @param {number[]} sizes Current sizes in pixels
+ * @param {number} index Item being resized
+ * @param {number} startDelta Movement of its top/left edge
+ * @param {number} endDelta Movement of its bottom/right edge
+ * @param {number[]} mins Smallest size allowed for each item
+ * @returns {boolean} True if any size changed
+ */
+GeometryUtils.resizeStackItem = function(sizes, index, startDelta, endDelta, mins) {
+    const last = sizes.length - 1;
+    if (last < 1) return false;
+    // The outer edges of a stack cannot move, so the opposite border takes over the change in size
+    if (index === 0) { endDelta -= startDelta; startDelta = 0; }
+    if (index === last) { startDelta -= endDelta; endDelta = 0; }
+
+    let changed = false;
+    const grow = (neighbour, amount) => {
+        const max = Math.max(0, sizes[neighbour] - mins[neighbour]);
+        const min = Math.min(0, mins[index] - sizes[index]);
+        const applied = Math.max(min, Math.min(max, amount));
+        if (applied === 0) return;
+        sizes[index] += applied;
+        sizes[neighbour] -= applied;
+        changed = true;
+    };
+    if (startDelta !== 0) grow(index - 1, -startDelta);
+    if (endDelta !== 0) grow(index + 1, endDelta);
+    return changed;
+};
+
+/**
+ * Gives a window that leaves the grid a sensible floating size and position.
+ * - saved.placed: where the user last had it floating; restored as it was
+ * - otherwise: centred at the app's own size, or at a comfortable size if that is unusable
+ * @param {KWin.Window} window
+ * @param {{x: number, y: number, width: number, height: number, placed?: boolean}|null} saved
+ * @param {KWin.Output} output
+ * @param {number} [staggerOffset] Shift from the centre, to cascade several windows
+ */
+GeometryUtils.centerAndOptimizeFloatingWindow = function(window, saved, output, staggerOffset = 0) {
     if (!window || !window.normalWindow) return;
-    const output = window.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
     const area = WorkspaceUtils.getUsableArea(output, window);
     if (!area) return;
 
+    const usable = !!saved && saved.width >= 100 && saved.height >= 60;
+    const restore = usable && saved.placed === true;
+    const fillsScreen = usable && (saved.width >= area.width - 80 || saved.height >= area.height * 0.82);
+
     let targetW = 0;
     let targetH = 0;
-
-    const checkGeo = savedGeometry || window.frameGeometry;
-    const isTiledOrHuge = checkGeo && (checkGeo.width >= area.width - 80 || checkGeo.height >= area.height - 80 || checkGeo.height >= area.height * 0.82 || window.fullScreen || window.maximizeMode !== 0);
-    const isTooSmall = !checkGeo || checkGeo.width < 300 || checkGeo.height < 200;
-
-    if (checkGeo && savedGeometry && !isTiledOrHuge && !isTooSmall) {
-        targetW = checkGeo.width;
-        targetH = checkGeo.height;
+    if (restore || (usable && !fillsScreen)) {
+        targetW = saved.width;
+        targetH = saved.height;
     } else {
         targetW = Math.floor(area.width * 0.62);
         targetH = Math.floor(area.height * 0.65);
     }
 
-    if (window.minSize) {
-        if (typeof window.minSize.width === "number" && window.minSize.width > 0) targetW = Math.max(targetW, window.minSize.width);
-        if (typeof window.minSize.height === "number" && window.minSize.height > 0) targetH = Math.max(targetH, window.minSize.height);
+    const minSize = window.minSize;
+    if (minSize) {
+        if (minSize.width > 0) targetW = Math.max(targetW, minSize.width);
+        if (minSize.height > 0) targetH = Math.max(targetH, minSize.height);
     }
-    if (window.maxSize) {
-        if (typeof window.maxSize.width === "number" && window.maxSize.width > 0 && window.maxSize.width < targetW) {
-            targetW = window.maxSize.width;
-        }
-        if (typeof window.maxSize.height === "number" && window.maxSize.height > 0 && window.maxSize.height < targetH) {
-            targetH = window.maxSize.height;
-        }
+    const maxSize = window.maxSize;
+    if (maxSize) {
+        if (maxSize.width > 0) targetW = Math.min(targetW, maxSize.width);
+        if (maxSize.height > 0) targetH = Math.min(targetH, maxSize.height);
     }
+    const margin = restore ? 0 : 80;
+    targetW = Math.max(20, Math.min(targetW, area.width > margin ? area.width - margin : area.width));
+    targetH = Math.max(20, Math.min(targetH, area.height > margin ? area.height - margin : area.height));
 
-    const maxCapW = area.width > 80 ? (area.width - 80) : Math.max(20, area.width);
-    const maxCapH = area.height > 80 ? (area.height - 80) : Math.max(20, area.height);
-    targetW = Math.max(20, Math.min(targetW, maxCapW));
-    targetH = Math.max(20, Math.min(targetH, maxCapH));
-
-    // Re-apply maxSize strictly in case maxCap exceeded it (already handled above) and ensure target fits monitor
-    targetW = Math.min(targetW, Math.max(20, area.width));
-    targetH = Math.min(targetH, Math.max(20, area.height));
-
-    const baseX = area.x + Math.floor((area.width - targetW) / 2);
-    const baseY = area.y + Math.floor((area.height - targetH) / 2);
-    const safeOffset = (typeof staggerOffset === "number" && isFinite(staggerOffset) && staggerOffset > 0) ? Math.round(staggerOffset) : 0;
-
-    let px = baseX;
-    let py = baseY;
-    if (safeOffset > 0) {
+    let px = restore ? saved.x : area.x + Math.floor((area.width - targetW) / 2);
+    let py = restore ? saved.y : area.y + Math.floor((area.height - targetH) / 2);
+    const offset = (!restore && staggerOffset > 0 && isFinite(staggerOffset)) ? Math.round(staggerOffset) : 0;
+    if (offset > 0) {
         const marginX = Math.min(24, Math.max(0, Math.floor((area.width - targetW) / 4)));
         const marginY = Math.min(24, Math.max(0, Math.floor((area.height - targetH) / 4)));
         const minX = area.x + marginX;
-        const maxX = Math.max(minX, area.x + area.width - targetW - marginX);
         const minY = area.y + marginY;
-        const maxY = Math.max(minY, area.y + area.height - targetH - marginY);
-        const spanX = maxX - minX + 1;
-        const spanY = maxY - minY + 1;
-        px = minX + (((baseX - minX) + safeOffset) % spanX);
-        py = minY + (((baseY - minY) + safeOffset) % spanY);
+        const spanX = Math.max(0, area.width - targetW - 2 * marginX) + 1;
+        const spanY = Math.max(0, area.height - targetH - 2 * marginY) + 1;
+        px = minX + ((px - minX + offset) % spanX);
+        py = minY + ((py - minY + offset) % spanY);
     }
 
-    // Hard viewport clamp: never place floating windows outside monitor bounds
+    // Never leave a floating window outside its monitor
     px = Math.max(area.x, Math.min(px, area.x + area.width - targetW));
     py = Math.max(area.y, Math.min(py, area.y + area.height - targetH));
 
@@ -226,167 +299,94 @@ GeometryUtils.centerAndOptimizeFloatingWindow = function(window, savedGeometry, 
     }
 };
 
-GeometryUtils.assignWindowRect = function(window, rect) {
-    if (!window || !window.normalWindow || !rect) return;
-    if (!isFinite(rect.x) || !isFinite(rect.y) || !isFinite(rect.width) || !isFinite(rect.height)) return;
-
-    const toQRect = GeometryUtils.toQRect;
-    const fg = window.frameGeometry;
-    const maxMode = window.maximizeMode;
-    const isMaximized = typeof maxMode === "number" && maxMode !== 0;
-
-    if (window._hilbertPseudo) {
-        const pseudoSrc = window._hilbertPseudoSize || fg || { width: 600, height: 400 };
-        let desiredW = Math.max(100, pseudoSrc.width || 600);
-        let desiredH = Math.max(100, pseudoSrc.height || 400);
-        if (window.minSize) {
-            if (typeof window.minSize.width === "number" && window.minSize.width > 0) desiredW = Math.max(desiredW, window.minSize.width);
-            if (typeof window.minSize.height === "number" && window.minSize.height > 0) desiredH = Math.max(desiredH, window.minSize.height);
-        }
-        if (window.maxSize) {
-            if (typeof window.maxSize.width === "number" && window.maxSize.width > 0) desiredW = Math.min(desiredW, window.maxSize.width);
-            if (typeof window.maxSize.height === "number" && window.maxSize.height > 0) desiredH = Math.min(desiredH, window.maxSize.height);
-        }
-
-        const pw = Math.min(desiredW, Math.max(20, rect.width));
-        const ph = Math.min(desiredH, Math.max(20, rect.height));
-        const px = rect.x + Math.floor((rect.width - pw) / 2);
-        const py = rect.y + Math.floor((rect.height - ph) / 2);
-        const targetGeo = toQRect(px, py, pw, ph);
-        const lastTarget = window._hilbertLastTargetRect;
-        const targetChanged = !lastTarget || lastTarget.x !== targetGeo.x || lastTarget.y !== targetGeo.y || lastTarget.width !== targetGeo.width || lastTarget.height !== targetGeo.height;
-        if (lastTarget) {
-            lastTarget.x = targetGeo.x; lastTarget.y = targetGeo.y; lastTarget.width = targetGeo.width; lastTarget.height = targetGeo.height;
-        } else {
-            window._hilbertLastTargetRect = { x: targetGeo.x, y: targetGeo.y, width: targetGeo.width, height: targetGeo.height };
-        }
-
-        const waylandMatches = fg && Math.abs(fg.x - targetGeo.x) <= 15 && Math.abs(fg.y - targetGeo.y) <= 15 && Math.abs(fg.width - targetGeo.width) <= 35 && Math.abs(fg.height - targetGeo.height) <= 35;
-        if (targetChanged || !waylandMatches || isMaximized) {
-            if (isMaximized || window.tile !== null || (window.quickTileMode && window.quickTileMode !== 0)) {
-                TileNodeUtils.untileWindow(window, true);
-            }
-            window.frameGeometry = targetGeo;
-        }
-        const cell = window._hilbertCellRect;
-        if (cell) {
-            cell.x = Math.round(rect.x); cell.y = Math.round(rect.y); cell.width = Math.round(rect.width); cell.height = Math.round(rect.height);
-        } else {
-            window._hilbertCellRect = { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
-        }
-        return;
-    }
-
-    let w = Math.max(20, rect.width);
-    let h = Math.max(20, rect.height);
-
-    const output = window.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
-    const outGeo = output ? output.geometry : null;
-    const screenW = (outGeo && outGeo.width > 100) ? outGeo.width : 1920;
-    const screenH = (outGeo && outGeo.height > 100) ? outGeo.height : 1080;
-
-    const minSize = window.minSize;
-    if (minSize) {
-        const minW = minSize.width;
-        const minH = minSize.height;
-        if (typeof minW === "number" && minW > 0 && minW <= screenW && minW > w) w = minW;
-        if (typeof minH === "number" && minH > 0 && minH <= screenH && minH > h) h = minH;
-    }
-    const maxSize = window.maxSize;
-    if (maxSize) {
-        const maxW = maxSize.width;
-        const maxH = maxSize.height;
-        if (typeof maxW === "number" && maxW > 0 && maxW < w) w = Math.max(20, maxW);
-        if (typeof maxH === "number" && maxH > 0 && maxH < h) h = Math.max(20, maxH);
-    }
-
-    const rxCell = Math.round(rect.x);
-    const ryCell = Math.round(rect.y);
-    const rwCell = Math.max(20, Math.round(rect.width));
-    const rhCell = Math.max(20, Math.round(rect.height));
-    const cell = window._hilbertCellRect;
-    if (cell) {
-        cell.x = rxCell; cell.y = ryCell; cell.width = rwCell; cell.height = rhCell;
-    } else {
-        window._hilbertCellRect = { x: rxCell, y: ryCell, width: rwCell, height: rhCell };
-    }
-
-    let targetX = rect.x;
-    let targetY = rect.y;
-
-    if (outGeo) {
-        if (!rect.allowOffscreenX) {
-            const screenX = outGeo.x;
-            targetX = Math.max(screenX, Math.min(targetX, screenX + screenW - w));
-        }
-        if (!rect.allowOffscreenY) {
-            const screenY = outGeo.y;
-            targetY = Math.max(screenY, Math.min(targetY, screenY + screenH - h));
-        }
-    }
-
-    const rx = Math.round(targetX);
-    const ry = Math.round(targetY);
-    const rw = Math.max(20, Math.round(w));
-    const rh = Math.max(20, Math.round(h));
-
-    const lastTarget = window._hilbertLastTargetRect;
-    const targetChanged = !lastTarget || lastTarget.x !== rx || lastTarget.y !== ry || lastTarget.width !== rw || lastTarget.height !== rh;
-    if (lastTarget) {
-        lastTarget.x = rx; lastTarget.y = ry; lastTarget.width = rw; lastTarget.height = rh;
-    } else {
-        window._hilbertLastTargetRect = { x: rx, y: ry, width: rw, height: rh };
-    }
-    if (targetChanged) {
-        window._hilbertTargetSeq = (window._hilbertTargetSeq || 0) + 1;
-    }
-
-    const waylandMatches = !isMaximized && fg && Math.abs(fg.x - rx) <= 4 && Math.abs(fg.y - ry) <= 4 && Math.abs(fg.width - rw) <= 8 && Math.abs(fg.height - rh) <= 8;
-    if (targetChanged || !waylandMatches) {
-        if (isMaximized || window.tile !== null || (window.quickTileMode && window.quickTileMode !== 0)) {
-            TileNodeUtils.untileWindow(window, true);
-        }
-        try {
-            window.frameGeometry = toQRect(rx, ry, rw, rh);
-        } catch (e) {
-            print("[Hilbert GeometryUtils] ERROR setting frameGeometry: " + e);
-        }
-    }
+/** Size of a pseudo-tiled window: its own size, as far as the tile and the app's limits allow. */
+GeometryUtils._getPseudoSize = function(window, tile) {
+    const wanted = window._hilbertPseudoSize || window.frameGeometry;
+    const min = window.minSize || { width: 0, height: 0 };
+    const max = window.maxSize || { width: 0, height: 0 };
+    const fit = (size, minimum, maximum, available) => {
+        let result = Math.max(100, size, minimum);
+        if (maximum > 0) result = Math.min(result, maximum);
+        return Math.min(result, Math.max(20, available));
+    };
+    return {
+        width: fit(wanted.width, min.width, max.width, tile.width),
+        height: fit(wanted.height, min.height, max.height, tile.height)
+    };
 };
 
-GeometryUtils.swapWindowsIfDropped = function(draggedWindow, windows, registry) {
-    if (!draggedWindow || !windows || !registry) return false;
-    try {
-        const geom = draggedWindow.frameGeometry;
-        if (!geom) return false;
+/** The wanted size, as far as the app's limits allow. */
+GeometryUtils._getAllowedSize = function(window, wanted, screen) {
+    const min = window.minSize || { width: 0, height: 0 };
+    const max = window.maxSize || { width: 0, height: 0 };
+    const fit = (size, minimum, maximum, limit) => {
+        let result = size;
+        if (minimum > result && minimum <= limit) result = minimum;
+        if (maximum > 0 && maximum < result) result = maximum;
+        return Math.max(20, result);
+    };
+    return {
+        width: fit(wanted.width, min.width, max.width, screen.width),
+        height: fit(wanted.height, min.height, max.height, screen.height)
+    };
+};
 
-        const centerX = geom.x + geom.width / 2.0;
-        const centerY = geom.y + geom.height / 2.0;
+/** Position closest to `position` where something of this size is inside the monitor. */
+GeometryUtils._keepOnScreen = function(position, size, screen) {
+    return {
+        x: Math.max(screen.x, Math.min(position.x, screen.x + screen.width - size.width)),
+        y: Math.max(screen.y, Math.min(position.y, screen.y + screen.height - size.height))
+    };
+};
 
-        for (let i = 0; i < windows.length; i++) {
-            const target = windows[i];
-            if (target === draggedWindow || !target.frameGeometry) continue;
+/** Moves or resizes a floating window, but not beyond its monitor. */
+GeometryUtils.placeFloatingWindow = function(window, rect) {
+    const screen = WorkspaceUtils.getWindowOutput(window).geometry;
+    const size = GeometryUtils._getAllowedSize(window, rect, screen);
+    const position = GeometryUtils._keepOnScreen(rect, size, screen);
+    TileNodeUtils.untileWindow(window, false);
+    window.frameGeometry = GeometryUtils.toQRect(position.x, position.y, size.width, size.height);
+};
 
-            const tx = target.frameGeometry.x;
-            const ty = target.frameGeometry.y;
-            const tw = target.frameGeometry.width;
-            const th = target.frameGeometry.height;
+/**
+ * Moves a window into its tile.
+ * @param {KWin.Window} window
+ * @param {{x: number, y: number, width: number, height: number, allowOffscreen?: boolean}} rect The tile
+ * @param {KWin.Output} output Monitor being laid out. KWin may still report another one for a window on the move.
+ */
+GeometryUtils.assignWindowRect = function(window, rect, output) {
+    if (!isFinite(rect.x) || !isFinite(rect.y) || !isFinite(rect.width) || !isFinite(rect.height)) return;
 
-            if (centerX >= tx && centerX <= tx + tw && centerY >= ty && centerY <= ty + th) {
-                const entryA = registry.getEntry(draggedWindow);
-                const entryB = registry.getEntry(target);
-                if (entryA && entryB && typeof entryA.layoutPosition === "number" && typeof entryB.layoutPosition === "number") {
-                    const temp = entryA.layoutPosition;
-                    entryA.layoutPosition = entryB.layoutPosition;
-                    entryB.layoutPosition = temp;
-                    print(`[Hilbert] Universal swap: swapped positions of '${draggedWindow.caption}' and '${target.caption}'`);
-                    return true;
-                }
-                break;
-            }
-        }
-    } catch (e) {
-        print(`[Hilbert] Error in swapWindowsIfDropped: ${e}`);
+    const screen = output.geometry;
+    const pseudo = !!window._hilbertPseudo;
+    const size = pseudo ? GeometryUtils._getPseudoSize(window, rect) : GeometryUtils._getAllowedSize(window, rect, screen);
+    let position = rect;
+    if (pseudo) {
+        position = { x: rect.x + Math.floor((rect.width - size.width) / 2), y: rect.y + Math.floor((rect.height - size.height) / 2) };
+    } else if (!rect.allowOffscreen) {
+        // For an app that insists on being larger than its tile
+        position = GeometryUtils._keepOnScreen(rect, size, screen);
     }
-    return false;
+
+    const target = {
+        x: Math.round(position.x), y: Math.round(position.y),
+        width: Math.max(20, Math.round(size.width)), height: Math.max(20, Math.round(size.height))
+    };
+    const last = window._hilbertLastTargetRect;
+    const targetChanged = !last || !GeometryUtils.isNear(last, target, 0, 0);
+    if (targetChanged) window._hilbertTargetSeq = (window._hilbertTargetSeq || 0) + 1;
+    window._hilbertLastTargetRect = target;
+    window._hilbertCellRect = {
+        x: Math.round(rect.x), y: Math.round(rect.y),
+        width: Math.max(20, Math.round(rect.width)), height: Math.max(20, Math.round(rect.height))
+    };
+
+    // KWin would move a maximized or snapped window back sooner or later, even if it is in the right place now
+    const held = WorkspaceUtils.isMaximized(window) || TileNodeUtils.isSnapped(window);
+    // Apps such as terminals round their size, so a few pixels of difference are fine
+    const inPlace = GeometryUtils.isNear(window.frameGeometry, target, pseudo ? 15 : 4, pseudo ? 35 : 8);
+    if (!held && !targetChanged && !window._hilbertWasDragged && inPlace) return;
+    window._hilbertWasDragged = false;
+    if (held) TileNodeUtils.untileWindow(window, true);
+    window.frameGeometry = GeometryUtils.toQRect(target.x, target.y, target.width, target.height);
 };

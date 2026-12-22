@@ -10,7 +10,7 @@ The Hilbert ecosystem is strictly modularized into three isolated components tha
 ### A. The KWin Script (`org.kde.kwin.hilbert`)
 - **Role**: The core tiling engine running directly inside the KWin compositor.
 - **Environment**: Executes within KWin's QuickJS engine.
-- **Limitations**: Plasma 6 aggressively sandboxes QuickJS. The script cannot read the filesystem, cannot spawn subprocesses, and has extremely limited D-Bus exposure.
+- **Limitations**: Plasma 6 aggressively sandboxes scripts. The script cannot read the filesystem, cannot spawn subprocesses, and can call D-Bus methods but not offer any.
 - **Structure**:
   - `main.js`: Entrypoint for KWin API instantiation.
   - `core/`: Contains `EngineDispatcher.js` (State/Debouncing), `EngineRenderer.js` (Retiling/Sorting), `EngineWindowEvents.js` (Signal Hooks), `EngineInput.js` (Shortcut Handling), `LayoutManager.js` (Layout Strategy), and `WindowRegistry.js` (State Memory).
@@ -19,8 +19,8 @@ The Hilbert ecosystem is strictly modularized into three isolated components tha
 
 ### B. The OSD Companion (`hilbert-osd`)
 - **Role**: A lightweight Python background daemon running in the user session.
-- **Purpose**: Bypasses the Wayland limitation where KWin scripts are forbidden from showing On-Screen Displays natively.
-- **How it works**: It tails the system journal (`journalctl -f -t kwin_wayland`), captures specific `[Hilbert] [OSD]` logs printed by the KWin script, and routes them to Plasma's native `/org/kde/osdService` via D-Bus and `notify-send`.
+- **Purpose**: Does what KWin scripts cannot do: reading `rules.json`, writing a log file, and restarting Hilbert if KWin dropped it.
+- **How it works**: It checks `rules.json` once per second and copies changes to `kwinrc`. It follows KWin's log in the systemd journal, writes Hilbert's lines to `~/.config/hilbert/hilbert.log`, and reports script errors through Plasma's `org.kde.osdService` or `notify-send`. Every 15 seconds it asks KWin whether Hilbert is still loaded.
 
 ### C. The Tray Applet (`hilbert-tray` / `hilbert_gui`)
 - **Role**: A native PyQt6 frontend providing real-time layout and gap manipulation.
@@ -34,16 +34,15 @@ Because the three components are sandboxed, Hilbert uses highly specific workaro
 
 ### Tray -> Script (Triggering Actions)
 - **Mechanism**: The KWin script registers native KDE shortcuts using KGlobalAccel.
-- **Execution**: When a user clicks a button in the Tray, the Python backend executes:
-  `qdbus-qt6 org.kde.kglobalaccel /component/kwin invokeShortcut cycle_layout`
+- **Execution**: When a user clicks a button in the Tray, it calls `invokeShortcut` on D-Bus, the same as:
+  `qdbus6 org.kde.kglobalaccel /component/kwin invokeShortcut hilbert_cycle_layout`
 
 ### Tray -> Script (Live Settings / Gaps)
-- **The Challenge**: QuickJS caches configuration in an `options` object that only updates if the script restarts or KWin fully reconfigures. Furthermore, slider-dragging (60fps) would crash KWin if we forced a reconfiguration on every tick.
-- **The Workaround**: 
-  1. The Tray uses `kwriteconfig6` to write directly to `~/.config/kwinrc` under `[Script-hilbert]`.
-  2. A `QTimer` debounces the user's slider dragging. Exactly 300ms after the drag stops, the Tray fires `qdbus-qt6 org.kde.KWin /KWin reconfigure`.
-  3. This forces KWin's `KSharedConfig` to drop its disk cache.
-  4. The script intercepts the `options.configChanged` signal, triggers a hot-reload, intentionally ignores its local `options` cache, and executes `KWin.readConfig()` to fetch the live gap values.
+- **The Challenge**: A box or slider changes many times per second, and every change makes KWin reload its configuration.
+- **The Solution**:
+  1. The Tray collects changes and writes them to `~/.config/kwinrc` under `[Script-org.kde.kwin.hilbert]` once you stop for a moment.
+  2. **Apply Changes** calls `reconfigure` on `org.kde.KWin /KWin`, and KWin reads the file again.
+  3. The script gets the `options.configChanged` signal, reads its settings with `KWin.readConfig()`, and does nothing further if none of them changed.
 
 ---
 
@@ -60,7 +59,7 @@ Because the three components are sandboxed, Hilbert uses highly specific workaro
 ### Unutilized Functions & Bypassed Systems
 - **`KWin::TileManager` (Native KDE Tiling API)**: **Unutilized.** Hilbert abandons KDE's built-in grid tiling API entirely. Instead, it manages tiling via absolute `frameGeometry` positioning, which allows for vastly more complex fractional splits (like Dwindle and Niri Columns) that the native grid cannot handle.
 - **`QTimer` / `Timer`**: **Unutilized.** KWin 6 QuickJS removed native QTimer support. We bypassed this by utilizing a custom `Promise` and KWin's internal event loop for delayed retiling.
-- **`XMLHttpRequest`**: **Unutilized.** Banned by Plasma 6 sandbox policies. IPC is routed through D-Bus instead.
+- **`XMLHttpRequest`**: Qt 6 blocks scripts from reading local files with it, unless KWin was started with `QML_XHR_ALLOW_FILE_READ=1`. The script tries once and otherwise uses the copy of `rules.json` in `kwinrc`.
 - **`callFunction` (D-Bus Scripting Interface)**: **Unutilized.** Plasma 6 dropped the ability to execute script functions via D-Bus arguments. We bypassed this by triggering KGlobalAccel shortcuts instead.
 
 ---
@@ -70,7 +69,7 @@ Because the three components are sandboxed, Hilbert uses highly specific workaro
 ### A. Implemented Features
 - **Real-Time Layout Cycle**: Seamlessly switch between Dwindle, Columns, and Master/Stack on the fly.
 - **Dynamic Live Gaps**: Inject uniform or directional padding into the active layout in real-time without script restarts.
-- **Wayland OSD Pill**: Native pop-up notifications for layout changes via the `hilbert-osd` daemon.
+- **Wayland OSD Pill**: Native on-screen messages for script errors, restarts and mistakes in `rules.json` via the `hilbert-osd` daemon.
 - **Rule Engine**: Regex-based window classification to automatically float dialogs or ignore panels.
 - **Floating Glue Prevention**: Automatically tracks and restores `normalWindow` geometry states upon un-tiling.
 - **Bismuth / Polonium**: Proven that KWin scripts can rival standalone WMs like Sway.
@@ -83,7 +82,7 @@ Because the three components are sandboxed, Hilbert uses highly specific workaro
   - Maintains a binary tree (`node.children`) of windows, calculating ratios and applying gaps mathematically before assigning `frameGeometry`.
 - **Columns (Niri-Style)**: 
   - Enforces a fixed maximum width for windows. As new windows open, it conceptually "overflows" them horizontally.
-- **TileUtils.js**: 
+- **GeometryUtils.js**: 
   - A math engine handling all `QRect` calculations, offset rects for inner/outer gaps, and scaling coordinates for multi-monitor setups.
 
 ---
@@ -142,7 +141,7 @@ To truly understand the evolution of Hilbert, it is vital to analyze the develop
 - **The Rule Engine (Regex Classifier)**: Built to identify and ignore Plasma Panels, splash screens, and dialogs. The regex-matching logic was constructed once and has remained incredibly stable against unexpected window states.
 
 ### Constant-Fix Developments (The Pain Points)
-- **Gap & Padding Math**: Calculating outer vs inner gaps (specifically inside `DwindleLayout.js` and `TileUtils.js`) required constant iteration. Fractional `QRect` coordinate spaces frequently resulted in overlapping borders or asymmetrical padding until the math was perfectly isolated.
+- **Gap & Padding Math**: Calculating outer vs inner gaps (specifically inside `DwindleLayout.js` and `GeometryUtils.js`) required constant iteration. Fractional `QRect` coordinate spaces frequently resulted in overlapping borders or asymmetrical padding until the math was perfectly isolated.
 - **Floating Geometry Restoration**: Forcing windows to untile and return to free-floating states (like in the "All Floating" layout) required multiple aggressive rewrites. We had to constantly fight KWin's internal state machine, which would often "glue" windows together or snap them back to their tiled dimensions. 
 
 ### Commonly Found Bugs in Development
@@ -171,10 +170,10 @@ An honest analysis of the source code reveals a mix of robust architectural vict
 
 ### Questionable Code (Code Smells)
 - **Global Window Iteration (`main.js -> retileAllScreens`)**: The engine currently loops over *every single window* in the workspace upon layout changes. This is an $O(n)$ operation. If a user has 100+ windows open across various virtual desktops, this could introduce micro-stutters.
-- **Coordinate Rounding (`TileUtils.js`)**: Fractional `QRect` coordinates are forced through `Math.floor()` during scaling calculations. While usually fine, on certain Wayland HiDPI fractional scaling setups, this can rarely result in a 1-pixel gap or overlap between windows.
+- **Coordinate Rounding (`GeometryUtils.js`)**: Fractional `QRect` coordinates are forced through `Math.floor()` during scaling calculations. While usually fine, on certain Wayland HiDPI fractional scaling setups, this can rarely result in a 1-pixel gap or overlap between windows.
 - **Legacy D-Bus Remnants (`DBusBridge.js`)**: The script still registers actions internally in a way that implies they can be called directly via D-Bus arguments, even though KWin 6 blocked this. It's technically dead code bridging to the Shortcut handler.
 
 ### Possible Future Complications, Bugs & Limitations
 - **Wayland Buffer Allocation Timing**: If a future KDE Plasma update changes the exact microsecond that Wayland allocates a new window's memory buffer, our custom `Promise` timeouts might fire too early. This will resurrect the dreaded bug where new windows snap to `1x1` pixels.
 - **Virtual Desktop Signal Drifts**: KWin's `currentDesktopChanged` signal sometimes fires *before* KWin has finished moving the window objects in memory. This race condition is the root cause of the current "Zero Padding on Desktop Switch" bug, and future KWin updates could make this timing even less predictable.
-- **KWin Scripting API Deprecations**: KDE Plasma moves fast. If the `workspace.windowList()` API is ever refactored into a different surface-management API (which is highly likely as Wayland matures), the entire `RuleEngine` and `TileUtils` stack will require a massive rewrite to support the new protocol.
+- **KWin Scripting API Deprecations**: KDE Plasma moves fast. If the `workspace.windowList()` API is ever refactored into a different surface-management API (which is highly likely as Wayland matures), the entire `WindowRuleEngine` and `GeometryUtils` stack will require a massive rewrite to support the new protocol.

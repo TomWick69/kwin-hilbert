@@ -22,55 +22,27 @@ DirectionalEngine.overlap = function(aMin, aMax, bMin, bMax) {
 };
 
 DirectionalEngine.prototype._getWindowRect = function(w) {
-    if (!w) return null;
-    const reg = this.engine ? this.engine.registry : null;
-    const entry = reg ? reg.getEntry(w) : null;
-    if (entry && entry.state === "tiled" && w._hilbertCellRect) {
-        return w._hilbertCellRect;
-    }
-    return w.frameGeometry;
+    return (this.engine.registry.getState(w) === "tiled" && w._hilbertCellRect) || w.frameGeometry;
 };
 
 /**
- * Retrieves visible normal windows on the exact same screen output and virtual desktop.
+ * Retrieves the other visible windows on the same monitor and the desktop it is showing.
  * @param {KWin.Window} basis
- * @param {boolean} [tiledOnly=false] When true, excludes floating, ignored, and maximized windows.
+ * @param {boolean} [tiledOnly=false] When true, only windows that are in the grid right now.
  * @returns {KWin.Window[]}
  */
 DirectionalEngine.prototype.getWindowsInContext = function(basis, tiledOnly = false) {
-    if (!basis || !basis.normalWindow) return [];
-    const allWin = WorkspaceUtils.getWorkspaceWindows();
-    const basisOutput = basis.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
-    const currentDesktop = workspace.currentDesktop;
-    const reg = this.engine ? this.engine.registry : null;
-
-    const results = [];
-    for (let i = 0; i < allWin.length; i++) {
-        const w = allWin[i];
-        if (!w || !w.normalWindow || w.specialWindow || w.minimized || w.lockScreen || w.splash || w.dock || w.fullScreen || w === basis) {
-            continue;
-        }
-        if (this.engine.closingWindows && this.engine.closingWindows.has(w)) {
-            continue;
-        }
-
-        if (reg) {
-            const entry = reg.getEntry(w);
-            if (entry && entry.state === "ignored") continue;
-            if (tiledOnly) {
-                if (!entry || entry.state !== "tiled") continue;
-                if (typeof w.maximizeMode === "number" && w.maximizeMode !== 0) continue;
-            }
-        } else if (tiledOnly && typeof w.maximizeMode === "number" && w.maximizeMode !== 0) {
-            continue;
-        }
-
-        if (!WorkspaceUtils.isWindowOnScreen(w, basisOutput)) continue;
-        if (!WorkspaceUtils.isWindowOnDesktop(w, currentDesktop)) continue;
-
-        results.push(w);
+    const output = WorkspaceUtils.getWindowOutput(basis);
+    if (tiledOnly) {
+        return this.engine.getWindowOrder(WorkspaceUtils.getCurrentSurfaceId(output)).filter((w) => w !== basis);
     }
-    return results;
+    const desktop = WorkspaceUtils.getCurrentDesktop(output);
+    const registry = this.engine.registry;
+    return WorkspaceUtils.getWorkspaceWindows().filter((w) => {
+        return w && w !== basis && registry.getState(w) !== "ignored" && !w.minimized && !w.fullScreen &&
+            WorkspaceUtils.isWindowOnScreen(w, output) && WorkspaceUtils.isWindowOnDesktop(w, desktop) &&
+            WorkspaceUtils.isWindowOnCurrentActivity(w);
+    });
 };
 
 DirectionalEngine.prototype.getNeighborByDirection = function(basis, dir, tiledOnly = false) {
@@ -183,71 +155,21 @@ DirectionalEngine.prototype.focusDirection = function(dir) {
 };
 
 DirectionalEngine.prototype.moveDirection = function(dir) {
-    if (this.engine && this.engine.isPaused) return;
+    if (this.engine.isPaused) return;
     const basis = workspace.activeWindow;
-    if (!basis || !basis.normalWindow || basis.fullScreen) return;
+    if (!basis || !basis.normalWindow || basis.fullScreen || WorkspaceUtils.isMaximized(basis)) return;
+    if (this.engine.registry.getState(basis) === "ignored") return;
 
-    const entry = this.engine.registry ? this.engine.registry.getEntry(basis) : null;
-    if (entry && entry.state === "ignored") return;
-
-    let isFloating = entry ? (entry.state === "floating") : (basis.tile === null);
-    const output = basis.output || workspace.activeScreen || (workspace.screens && workspace.screens[0]);
-    if (!isFloating && this.engine && this.engine.layoutManager && output) {
-        const surfaceId = WorkspaceUtils.computeSurfaceId(output, workspace.currentDesktop);
-        if (this.engine.layoutManager.getActiveLayoutId(surfaceId) === "floating") {
-            isFloating = true;
-        }
-    }
-
-    if (isFloating) {
-        const gen = (this.engine && this.engine.configManager && typeof this.engine.configManager.getGeneralSettings === "function") ? this.engine.configManager.getGeneralSettings() : {};
-        const step = (typeof gen.moveStep === "number") ? gen.moveStep : 60;
+    if (this.engine.isWindowFloating(basis)) {
+        const step = this.engine.configManager.getGeneralSettings().moveStep;
         const fg = basis.frameGeometry;
-        if (!fg) return;
-        let nx = fg.x;
-        let ny = fg.y;
-        switch (dir.toLowerCase()) {
-            case "left":  nx -= step; break;
-            case "right": nx += step; break;
-            case "up":    ny -= step; break;
-            case "down":  ny += step; break;
-        }
-        GeometryUtils.assignWindowRect(basis, { x: nx, y: ny, width: fg.width, height: fg.height });
-        delete basis._hilbertCellRect;
+        const dx = dir === "left" ? -step : (dir === "right" ? step : 0);
+        const dy = dir === "up" ? -step : (dir === "down" ? step : 0);
+        GeometryUtils.placeFloatingWindow(basis, { x: fg.x + dx, y: fg.y + dy, width: fg.width, height: fg.height });
         return;
     }
 
-    // Do not swap a maximized window with tiled siblings
-    if (typeof basis.maximizeMode === "number" && basis.maximizeMode !== 0) return;
-
-    // Tiled window: strictly pick a TILED neighbor (never floating/ignored/maximized windows)
+    // Tiled windows only swap with each other
     const neighbor = this.getNeighborByDirection(basis, dir, true);
-    if (!neighbor) return;
-
-    let didNativeSwap = false;
-    if (this.engine.layoutManager && output) {
-        const surfaceId = WorkspaceUtils.computeSurfaceId(output, workspace.currentDesktop);
-        const activeLayout = this.engine.layoutManager.getActiveLayout(surfaceId);
-        if (activeLayout && typeof activeLayout.swapWindows === "function" && activeLayout.swapWindows(basis, neighbor, output)) {
-            didNativeSwap = true;
-        }
-    }
-
-    if (didNativeSwap) {
-        // Keep windowOrderMap & registry layoutPosition synchronized after native 2D/tree swaps
-        if (typeof this.engine._syncSwappedOrder === "function") {
-            this.engine._syncSwappedOrder(basis, neighbor);
-        }
-    } else if (typeof this.engine.swapWindowsInOrder === "function") {
-        this.engine.swapWindowsInOrder(basis, neighbor);
-    } else {
-        const tmpTile = basis.tile;
-        basis.tile = neighbor.tile;
-        neighbor.tile = tmpTile;
-    }
-
-    if (output && typeof this.engine.retileScreen === "function") {
-        this.engine.retileScreen(output);
-    }
-    workspace.activeWindow = basis;
+    if (neighbor && this.engine.swapWindows(basis, neighbor)) workspace.activeWindow = basis;
 };

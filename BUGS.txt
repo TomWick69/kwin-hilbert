@@ -1,0 +1,400 @@
+HILBERT BUG REPORT
+==================
+Status, 2026-12-22: 44 of the 46 bugs are fixed, and H8 and L9 as far as possible:
+
+  H8   KWin does not let scripts read files. So hilbert-osd passes rules.json on when you save
+       it, and the tray does on Apply. Without either of them, the reload shortcut now tells
+       you so on screen instead of silently using the old rules.
+  L9   Stack windows now make room for each other, but if their minimum heights together are
+       taller than the screen, they still have to overlap.
+
+Changed behaviour to know about:
+  H3   New default keys: focus right Meta+N, move right Meta+Shift+N, increase width Meta+Ctrl+N,
+       pseudo-tile Meta+Shift+Y.
+  H5   Releases contain the tray and hilbert-osd as Python files. The bug was deeper than the
+       missing file: a packed tray cannot use the system's Kirigami.
+  M9   Dwindle follows "New Window Placement" now. Its default is still "End", as before.
+       Choose "Right of Active Window" to split the focused window.
+  L10  A custom shortcut with a non-English name gets a new ID, so its key has to be assigned
+       once more.
+
+Known limit, not new:
+  - Niri: a column that is scrolled out of view and then sent to another monitor from the
+    task manager stays on its old monitor. KWin keeps the relative position, which is
+    still off-screen there, and sends no signal.
+
+How the fixes were tested:
+  - On real KWin 6.8.4 (Arch packages) and 6.6.4 (Ubuntu packages): the steps of the bugs marked
+    [REAL], the installer, uninstaller, tray, hilbert-osd, and stress tests.
+  - More than 30,000 random simulated sessions of 60 actions each, on 1 to 3 monitors. The last
+    30,000 had no overlaps, holes, lost windows or crashes.
+  - Not tested: a real GPU, how smooth animations look, physical monitor hotplug, the real lock
+    screen, hilbert-osd started by systemd, and the release workflow on GitHub.
+
+The rest of this file is the original report. Its line numbers refer to the old code.
+
+
+ORIGINAL REPORT
+===============
+Commit tested : 3dd2e7c
+Tested on     : Arch Linux packages, KWin / Plasma 6.8.4, Qt 6.12.1 (current Arch)
+                and KWin / Plasma 6.6.4 (Ubuntu 26.04 packages)
+                Both on Wayland, headless, no physical GPU or monitor
+Date          : 2026-12-22
+Nothing in the source was changed. This file is the only addition.
+
+How each bug was checked:
+  [REAL]  reproduced on real KWin with real windows, shortcuts and mouse drags.
+          On both versions, except H5 (6.6.4 only), M21 (needs 6.7 or newer) and the
+          minimize and maximize cases of H2 (6.8.4 only, simulated before that).
+  [MOCK]  reproduced by running your real engine code against a simulated KWin
+  [READ]  found by reading the code, not run
+
+Paths are relative to src/script/ unless they start with src/ or are in the repo root.
+All geometry is x,y widthxheight on a 1920x1080 screen with 8 px gaps.
+
+Totals: 9 high, 21 medium, 16 low.
+
+
+======================================================================
+HIGH
+======================================================================
+
+H1. Niri columns scroll onto the neighbouring monitor  [REAL]
+    Where    : layouts/ScrollableNiriLayout.js (applyLayout), layouts/niri/NiriViewport.js
+    Steps    : Two monitors side by side, Niri layout. Put 1 window on the left
+               monitor, then open 3 or more on the right one.
+    Expected : Columns scrolled out of view are hidden.
+    Actual   : They are drawn on top of the left monitor's windows. KWin then
+               reports them as being on the left monitor, so Hilbert adds them to
+               that monitor's layout for good.
+               Seen: third window opened -> B1 at 536,8 on the left monitor, over A1.
+               Fourth window opened -> B1 is now a permanent column on the left monitor.
+    Why      : "Off-screen" positions are only off-screen when there is no monitor
+               on that side. Nothing checks for a neighbour.
+
+H2. Windows lose their place after F11, minimize or maximize  [REAL]
+    Where    : layouts/DwindleLayout.js:458-503, layouts/niri/NiriGrid.js:70,
+               utils/WindowFilter.js:43-66
+    Steps    : Dwindle, open W1-W4. Fullscreen W1 (F11), then leave fullscreen.
+    Expected : W1 returns to 8,8 948x1064.
+    Actual   : W1 returns to 964,812 948x260, the smallest tile, and W2, W3 and W4
+               have all moved. Custom split sizes are lost too.
+    Also     : - minimize then restore does the same
+               - maximize, switch desktop and back, unmaximize does the same
+               - Niri: a stacked window leaves its stack and loses its custom width [REAL]
+               Master & Stack is not affected.
+    Why      : A window that is not currently tileable is removed from the tree, and
+               re-added at the end when it comes back.
+
+H3. Four default shortcuts do nothing on a normal Plasma install  [REAL]
+    Where    : main.js:356, 367, 372, 374
+    Shortcuts: Meta+R (Focus Right), Meta+Shift+R (Move Right),
+               Meta+Ctrl+R (Increase Width), Meta+P (Pseudo-tile)
+    Steps    : Fresh profile, with Spectacle and KScreen installed (both are part of
+               Plasma). Install Hilbert and press Meta+R.
+    Actual   : Hilbert does nothing, with no warning. Spectacle already owns the three R
+               keys and KScreen owns Meta+P.
+    Proof    : On 6.8.4 with the Spectacle and KScreen shortcut files removed, Meta+R,
+               Meta+Shift+R and Meta+P work (Meta+Ctrl+R was not retried).
+    Note     : On 6.6.4 KDE registers Hilbert's four with no key. On 6.8.4 the config
+               still says  hilbert_focus_right=Meta+R  although the key does not work, so
+               the conflict is harder to spot there.
+               The other 22 shortcuts were registered with their documented keys.
+
+H4. Custom shortcuts fire several times per press after a hot-reload  [REAL]
+    Where    : package/contents/ui/main.qml:150
+    Steps    : Add  bind = Cyc Test, cycle_layout, "x"  then hot-reload twice and
+               press it once.
+    Expected : One layout step.
+    Actual   : Three steps. After N reloads it fires N+1 times. Toggles such as
+               toggle_floating look dead after an odd number of reloads, because
+               they flip twice.
+    Why      : The old handler is only disconnected if typeof existing.activated is
+               "object". The measured behaviour shows that branch is not taken, so
+               handlers pile up. Built-in shortcuts are not affected.
+
+H5. The tray from the release ZIP cannot start  [REAL]
+    Where    : .github/workflows/release.yml (pyinstaller line for hilbert_gui.py),
+               src/tray/hilbert_gui.py (qml_file)
+    Steps    : Build the tray with the workflow's PyInstaller options and run it.
+    Actual   : "SettingsWindow.qml: No such file or directory
+                Failed to load QML layout!"  and it exits.
+    Why      : SettingsWindow.qml is never bundled (no --add-data). Every release
+               built by this workflow has the problem.
+
+H6. One bad rule in rules.json applies to every window  [REAL, typo case MOCK]
+    Where    : config/WindowRuleEngine.js:155-175 and 239-245
+    Steps    : { "match": { "resourceClass": "*firefox*" }, "action": "float" }
+               then open Konsole-class windows.
+    Expected : The rule is skipped, ideally with a warning.
+    Actual   : All windows float. The same happens with "c++" and with a misspelled
+               key such as "resourceclass".
+    Why      : An invalid pattern or unknown key leaves the rule with no conditions,
+               and a rule with no conditions matches everything.
+
+H7. Mouse resize moves the wrong border  [REAL]
+    Where    : layouts/DwindleLayout.js:600-638, layouts/MasterStackLayout.js:384,
+               layouts/niri/NiriGrid.js:338-340
+    Steps    : Dwindle with 4 windows. Drag the LEFT edge of W3 (964,544 470x528)
+               100 px to the left.
+    Expected : The W1 / W3 border moves left.
+    Actual   : W3's RIGHT border moves right instead (W3 570 wide, W4 370). Dragging
+               the right edge gives exactly the same result.
+    Also     : - Master: dragging M3's TOP edge up 60 px moves its bottom edge down [REAL]
+               - Niri: same for the middle window of a 3-window stack [MOCK]
+
+H8. The hot-reload shortcut does not load your rules.json changes  [REAL]
+    Where    : package/contents/ui/main.qml:110-137, config/ConfigManager.js:212-220,
+               src/osd/hilbert-osd (ConfigCache._check_rules_json)
+    Steps    : Edit rules.json, save, press Meta+Ctrl+Shift+R.
+    Expected : New rules apply.
+    Actual   : The old rules are used. With the OSD running, a second press works.
+               Without the OSD, no number of presses works.
+    Why      : Qt 6 blocks scripts from reading local files. KWin's log says:
+                 "XMLHttpRequest: Using GET on a local file is disabled by default."
+               So the engine falls back to a copy in kwinrc. The OSD updates that
+               copy, but only after it sees a Hilbert log line, which is after the
+               reload has already happened. The tray's Apply button also updates it [READ].
+
+H9. Just starting the tray overwrites your settings  [REAL]
+    Where    : src/tray/SettingsWindow.qml (all SpinBoxes with onValueChanged)
+    Steps    : Set these in System Settings (all allowed there), then start the tray
+               and touch nothing.
+                 globalPadding      150  ->  100
+                 moveStep           400  ->  200
+                 resizeStep           5  ->   10
+                 animationDuration 1500  -> 1000
+    Why      : The tray's limits are tighter than System Settings'. Each box clamps
+               the value on load, and onValueChanged writes the clamped value back.
+
+
+======================================================================
+MEDIUM
+======================================================================
+
+Rules and config
+----------------
+M1.  Editing a rule without changing the number of rules is ignored by auto-reload  [REAL]
+     config/ConfigManager.js:413-427
+     Changing "foo -> float" to "bar -> float" and applying leaves open "bar" windows
+     tiled. New ones float. Only the number of rules is compared, not their content.
+
+M2.  "tile" rules cannot override the ignore list  [REAL]
+     config/WindowRuleEngine.js:219-245
+     The code says user rules take precedence, but the ignore lists run first. An app
+     in the ignore list with "action": "tile" stays untiled.
+
+M3.  The "general" section of rules.json does nothing  [REAL]
+     config/ConfigManager.js:397-403
+     defaultLayout and padding are documented there (Documentation/Hilbert.md) but are
+     skipped whenever KWin's own config is available, which is always.
+
+M4.  Some state changes are missed on hot-reload  [MOCK]
+     main.js:497-528
+     - a window going from "ignore" to "float", or "float" to "ignore", keeps its old state
+     - a window that is minimized during the reload is never tiled when restored
+
+M5.  Apps titled exactly "Settings", "Preferences" or "Desktop" are never tiled  [REAL]
+     config default ignoreTitles
+     An already tiled app is also dropped from the layout when its title changes to one
+     of these [MOCK].
+
+Custom shortcuts
+----------------
+M6.  The documented "set_layout dwindle" custom shortcut does nothing  [REAL]
+     main.js:395
+     Hilbert.md gives  bind = Set Layout Dwindle, set_layout dwindle, "Dwindle Layout"
+     as an example. The whole string is used as the action name and the argument is
+     never split off. The third field (message) is also unused.
+
+M7.  Editing custom shortcuts in the tray breaks them  [REAL]
+     src/tray/hilbert_gui.py:99, 204
+     The tray reads kwinrc without undoing KDE's escaping, so line breaks show up as a
+     literal \n. After any edit they are saved as text, and your separate "bind" lines
+     are merged into one. The second shortcut is lost.
+
+M8.  The Custom Shortcuts and Logs boxes in System Settings are not connected  [READ]
+     package/contents/ui/config.ui vs package/contents/config/main.xml
+     kcfg_customShortcuts and kcfg_lastLogSummary have no entry in main.xml, so the
+     page cannot load or save them.
+
+Layouts
+-------
+M9.  Dwindle always splits the last tile, not the focused one  [REAL]
+     layouts/DwindleLayout.js:208-315 and 500
+     With W1 focused, a new window splits W3 at the end of the spiral. The docs promise
+     the focused one. The "New Window Placement" setting also has no effect in Dwindle
+     [MOCK], although the file header says it is honoured.
+
+M10. A window marked "Keep Above" leaves its tile but still covers it  [REAL]
+     utils/WindowFilter.js:43
+     Tile W4, set Keep Above, open W5. W4 and W5 end up on exactly the same rectangle
+     (964,544 948x528). Turning Keep Above off does not re-tile it either [MOCK].
+
+M11. With desktop isolation OFF, the layout resets on every desktop switch  [REAL]
+     layouts/DwindleLayout.js:458-503, main.js:427
+     Resize W1 to 787 wide, go to desktop 2 and back: it is 948 again. Splits are lost
+     too [MOCK]. Isolation ON works correctly.
+
+M12. After unplugging and replugging a monitor, a window often stays behind  [REAL]
+     main.js:315
+     3 windows on monitor 2. After removing and restoring the monitor, one of them was
+     stuck on monitor 1 in 6 of 7 runs on 6.6.4 and 5 of 11 on 6.8.4. Without Hilbert it
+     never happened (0 of 5 on each version).
+
+M13. Master & Stack: dragging an ignored window reorders your tiles  [REAL]
+     layouts/MasterStackLayout.js:313-345, core/EngineWindowEvents.js:260-279
+     Drag KCalc over W2 and drop it: W2 and W3 swap places. With Drag Action set to
+     "Untile & Float", the ignored window also becomes "floating" [MOCK].
+
+M14. With Drag Action = "Untile & Float", resizing from the left edge floats the window  [REAL]
+     DwindleLayout.js:553, NiriGrid.js:365, MasterStackLayout.js:318
+     Resizing from the right edge is fine. A left or top resize moves the window's
+     position, and that is mistaken for a move. Dwindle is REAL, Niri and Master MOCK.
+
+M15. Corner resize mostly applies one direction  [REAL]
+     layouts/DwindleLayout.js:600-638
+     Dragging W2's bottom-left corner by -100,+100 moved the left border 100 px but the
+     bottom border only 8 px.
+
+M16. All Floating: opening a window un-snaps the others  [REAL]
+     utils/WindowFilter.js:83-85, layouts/FloatingLayout.js
+     Snap F1 with Meta+Left, open F3: F1 jumps back to its old size and position.
+
+M17. Niri: "Increase Width" can make a window narrower  [MOCK]
+     layouts/niri/NiriGrid.js:495-506
+     With custom widths of 80 %, the first press changes 1523 px to 992 px. In "Baked"
+     mode it jumps from 700 to 992. It starts from a fixed 50 % / 45 %, not the current
+     width.
+
+M18. Windows from other Activities take up tiles  [MOCK]
+     utils/WindowFilter.js, main.js
+     Activities are never checked and activity switches are not listened to, so you get
+     an empty hole for each window that lives on another Activity.
+
+M21. Plasma's separate virtual desktops per monitor are not supported  [REAL, 6.8.4]
+     core/EngineRenderer.js:17, and other uses of workspace.currentDesktop
+     This is a newer KWin option (PerOutputVirtualDesktops, in 6.7 and later), off by
+     default. Turn it on, show desktop 1 on the left monitor and desktop 2 on the right,
+     then move one of three windows from left to right. The left monitor keeps an empty
+     hole (A2 stays 948x528 instead of 948x1064), even after clicking a window there.
+     2 of 2 runs with the option on, 0 of 2 with it off.
+     Hilbert asks for one global "current desktop", which follows the focused monitor, and
+     skips every monitor showing a different one. KWin offers
+     workspace.currentDesktopForScreen(output) for this.
+
+Pause and lock
+--------------
+M19. Changes made while the screen is locked or tiling is paused are not repaired  [MOCK]
+     utils/WindowFilter.js:38-41, core/EngineWindowEvents.js
+     - a window closing during lock leaves a hole after unlock
+     - pause, F11, resume, F11: the window comes back on top of the others
+     - pausing during the "Morphing Launch Delay" leaves that window untiled for good
+
+Companions
+----------
+M20. The OSD watchdog quits instead of reviving Hilbert  [REAL]
+     src/osd/hilbert-osd:30, 311-329, 363
+     Unload the script unexpectedly: 25 s later the OSD says "Hilbert not running,
+     terminating..." and exits. It waits for a KWin message "Unloading script ...
+     hilbert" that KWin never prints (6.6.4 or 6.8.4), so the revive code is never reached.
+     "Enable Liveness Auto-Revive" has no effect.
+
+
+======================================================================
+LOW
+======================================================================
+
+L1.  Switching layout throws away your manual window order [MOCK] and, in All Floating,
+     windows you moved go back to the default cascade [REAL]. core/LayoutManager.js:160
+
+L2.  Floating a tiled window always centres it. Its previous floating position is not
+     remembered. [MOCK]
+
+L3.  Floating a small app blows it up: 280x180 becomes 1190x702. [MOCK]
+     utils/GeometryUtils.js:164-172
+
+L4.  Windows floated by a hot-reloaded rule keep their full tile size and end up hidden
+     behind other tiles. The docs say they are centred and resized. [REAL]
+
+L5.  Fixed-size windows are tiled and leave a gap (400x300 app in a 948x528 tile). [REAL]
+
+L6.  Meta+Shift+F on an ignored window (e.g. KCalc) tiles it, but it is ignored again as
+     soon as its title changes. [MOCK]
+
+L7.  Snapping a tiled window with Meta+Left leaves it out of the grid until something
+     else causes a re-tile. [REAL]
+
+L8.  Master & Stack: pressing Increase Width with one window open shows nothing, but
+     changes the split used when the next window opens. [MOCK]
+
+L9.  Master & Stack: stack windows overlap when their minimum heights do not fit (5
+     stack windows with a 400 px minimum). The release notes accept some overlap here,
+     so this may be intended. [MOCK]
+
+L10. Custom shortcuts with non-English names can get the same ID and replace each other.
+     config/ConfigManager.js:357 [MOCK]
+
+L11. Uninstall is incomplete. package.sh:114-130 [REAL]
+     - runs a full build first
+     - the tray keeps running
+     - 26 shortcuts and the settings section stay in KDE's config
+     - hilbert-tray.elf and hilbert-osd.elf from a release install stay in ~/.local/bin
+     - kwin4_effect_geometry_change (if you use it) stays disabled
+     - the release ZIP has no uninstaller at all
+
+L12. package.sh only works from the repo folder. From anywhere else it fails and leaves a
+     build_package folder behind. [REAL]
+
+L13. install.sh prints "Installation Complete!" and exits 0 even when it found nothing to
+     install. [REAL]
+
+L14. After "package.sh --install" Hilbert is not loaded until you log in again, but the
+     tray starts right away. The tray closes itself with an error after about 30 s when
+     Hilbert is not loaded. --live-reload works fine. [REAL]
+
+L15. Documentation does not match the code:
+     - Hilbert.md says hot-reload is Meta+Shift+R. It is Meta+Ctrl+Shift+R.
+     - Hilbert.md says focus is Meta+H/J/K/L or arrows. It is Meta+H/J/K/R, no arrows.
+     - The qdbus6 ... /Hilbert triggerAction commands do not exist in KWin 6. [REAL]
+     - "dump_logs" writes nothing (core/Logger.js:86 just returns false).
+     - RevertDialog.qml and custom layouts in ~/.config/hilbert/layouts/ do not exist.
+     - Layout-change popups are described, but the engine never sends them.
+     - The tray calls kwin4_effect_geometry_change "built-in". Neither KWin 6.6.4 nor
+       6.8.4 ships it.
+
+L16. Hilbert uses a KWin function that is marked for removal. [REAL]
+     core/EngineRenderer.js:52-53. KWin's log says: "workspace.tilingForScreen() is
+     deprecated: use workspace.rootTile() instead". It still works in 6.8.4.
+
+
+======================================================================
+WHAT WORKED
+======================================================================
+- 4,000 random simulated sessions of 60 actions each (open, close, move, resize,
+  minimize, F11, maximize, float, layout and desktop switches): no overlaps, holes,
+  off-screen windows or crashes. The only failing runs were extra ones with Niri on two
+  monitors, which fits H1.
+- The hilbert_animations effect on Plasma 6.8.4. It loads without script errors, and
+  screenshots after opening, closing, F11, maximize, minimize, layout cycling and resizing
+  showed every window visible and exactly where KWin says it is. Smoothness was not judged.
+- Stress test on real KWin (6 windows at once, rapid layout cycling, float / maximize /
+  pause spam): no overlaps and no script errors.
+- All four layouts, gaps, swap by dragging, per-desktop layouts, dragging between
+  monitors, live gap changes, --live-reload, and real Konsole and KCalc windows.
+- Every .js file passes a syntax check. shellcheck and pyflakes found only style notes.
+
+
+======================================================================
+NOT TESTED
+======================================================================
+- A real GPU. Plasma 6.8.4 ran with software OpenGL, and because the test machine's kernel
+  has no /dev/udmabuf, a small stand-in for that one device was used. KWin, Qt and Hilbert
+  themselves were the unmodified Arch / repo versions.
+- How smooth the animations look or perform.
+- H5 on Arch. The release tray was only built and run on the Ubuntu system.
+- Physical monitor hotplug (simulated by disabling the output), fractional scaling,
+  X11 apps, and games.
+- The real lock screen and Activities (simulated only, see M18 and M19).
+- hilbert-osd as a systemd service. It was run by hand, reading KWin's log directly.

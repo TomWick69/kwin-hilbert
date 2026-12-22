@@ -16,7 +16,6 @@ import { WindowRuleEngine } from "./config/WindowRuleEngine.js";
 import { LayoutManager } from "./core/LayoutManager.js";
 import { DBusBridge } from "../bridge/DBusBridge.js";
 import { WorkspaceUtils } from "./utils/WorkspaceUtils.js";
-import { TileNodeUtils } from "./utils/TileNodeUtils.js";
 import { GeometryUtils } from "./utils/GeometryUtils.js";
 import { WindowRegistry } from "./core/WindowRegistry.js";
 import { DirectionalEngine } from "./core/DirectionalEngine.js";
@@ -30,21 +29,68 @@ var _hilbertSetTimeoutFn = null;
 var _hilbertClearTimeoutFn = null;
 var _hilbertUnregisterShortcutFn = null;
 var _hilbertReadConfigFileFn = null;
+var _hilbertShowMessageFn = null;
 var _hilbertQmlHandlesConfigChanged = false;
 var _hilbertActiveEngine = null;
 
+const RELOAD_NOTICE_MS = 1500; // hilbert-osd passes on changes to rules.json within a second
+const RECENT_CHANGE_MS = 60000;
+
+/** Every action with a shortcut of its own. The default keys are in ConfigManager. */
+const BUILTIN_SHORTCUTS = {
+    toggle_floating: "Toggle Float",
+    toggle_maximize: "Toggle Maximize",
+    toggle_desktop_isolation: "Toggle Desktop Isolation (Per-Desktop Layouts)",
+    cycle_layout: "Cycle Layout on Current Monitor",
+    promote_master: "Promote Active Window to Master Position",
+    focus_left: "Focus Left",
+    focus_right: "Focus Right",
+    focus_up: "Focus Up",
+    focus_down: "Focus Down",
+    consume_left: "Consume/Expel Window Left",
+    consume_right: "Consume/Expel Window Right",
+    consume_into_column: "Consume Window Into Column",
+    scroll_left: "Scroll Columns Left (Niri)",
+    scroll_right: "Scroll Columns Right (Niri)",
+    move_left: "Move Focused Window Left",
+    move_right: "Move Focused Window Right",
+    move_up: "Move Focused Window Up",
+    move_down: "Move Focused Window Down",
+    togglesplit: "Toggle Dwindle Split Direction",
+    pseudotile: "Toggle Pseudo-Tiling Mode",
+    increase_width: "Increase Window Width",
+    decrease_width: "Decrease Window Width",
+    increase_height: "Increase Window Height",
+    decrease_height: "Decrease Window Height",
+    reload_config: "Hot-Reload Configuration",
+    toggle_pause: "Pause Tiling Engine"
+};
+
 export function HilbertEngine() {
-    this.closingWindows = new Set();
-    this._hiddenSpawnWindows = new Map();
-    this.initTimer = null;
     this._destroyed = false;
     this._isInitializing = false;
-    this._lastConfigReloadMs = 0;
+    this.isPaused = false;
+    this._isRetiling = false;
+    this._suppressActivateRetile = false;
+    this._retileAfterUnlock = false;
+    this._screensSettling = false;
+    this._screenSignature = "";
     this._builtinsRegistered = false;
+    this._lastConfigReloadMs = 0;
+
+    this.initTimer = null;
+    this._retileTimer = null;
+    this._screenTimer = null;
+    this._reloadNoticeTimer = null;
+
+    this.windowOrderMap = new Map(); // surfaceId -> windows laid out there, in order
+    this._retilingSurfaces = new Set();
+    this._pendingNiriDriftWindows = [];
+    this._hiddenSpawnWindows = new Map(); // window -> its own opacity
     this._registeredCustomShortcutIds = new Set();
     this._workspaceConns = [];
-    this._windowConns = new Map();
-    this._windowTimers = new Map();
+    this._windowConns = new Map(); // window -> [{ signal, fn }]
+    this._windowTimers = new Map(); // window -> Map<timer name, handle>
 
     try {
         this._init();
@@ -67,59 +113,32 @@ HilbertEngine.prototype.destroy = function() {
     this.isPaused = true;
     print("[Hilbert] Shutting down engine instance and disconnecting all KWin signals...");
 
-    if (this._workspaceConns) {
-        for (let i = 0; i < this._workspaceConns.length; i++) {
-            const c = this._workspaceConns[i];
-            try { c.signal.disconnect(c.fn); } catch (e) {}
+    const disconnectAll = (conns) => {
+        for (let i = 0; i < conns.length; i++) {
+            try { conns[i].signal.disconnect(conns[i].fn); } catch (e) {}
         }
-        this._workspaceConns = [];
-    }
+    };
+    disconnectAll(this._workspaceConns);
+    this._workspaceConns = [];
+    this._windowConns.forEach(disconnectAll);
+    this._windowConns.clear();
 
-    if (this._hiddenSpawnWindows) {
-        for (const [win, restoreOpacity] of this._hiddenSpawnWindows.entries()) {
-            try {
-                if (win && typeof win.opacity === "number" && win.opacity < 0.01) {
-                    win.opacity = (typeof restoreOpacity === "number" && restoreOpacity > 0) ? restoreOpacity : 1.0;
-                }
-            } catch (e) {}
-        }
-        this._hiddenSpawnWindows.clear();
-    }
+    this._hiddenSpawnWindows.forEach((opacity, window) => {
+        try { window.opacity = opacity; } catch (e) {}
+    });
+    this._hiddenSpawnWindows.clear();
 
-    if (this._windowTimers) {
-        for (const timers of this._windowTimers.values()) {
-            for (const t of timers) {
-                this.kwinClearTimeout(t);
-            }
-        }
-        this._windowTimers.clear();
-    }
-
-    if (this.initTimer) {
-        this.kwinClearTimeout(this.initTimer);
-        this.initTimer = null;
-    }
-
-    if (this._retileDebounceTimer) {
-        this.kwinClearTimeout(this._retileDebounceTimer);
-        this._retileDebounceTimer = null;
-        this._retileDebounce = false;
-    }
-
-    if (this._windowConns) {
-        for (const [win, conns] of this._windowConns.entries()) {
-            for (let i = 0; i < conns.length; i++) {
-                try { conns[i].signal.disconnect(conns[i].fn); } catch (e) {}
-            }
-            try { if (win) delete win._hilbertConnected; } catch (e) {}
-        }
-        this._windowConns.clear();
-    }
+    this._windowTimers.forEach((timers) => timers.forEach((handle) => this.kwinClearTimeout(handle)));
+    this._windowTimers.clear();
+    this.kwinClearTimeout(this.initTimer);
+    this.kwinClearTimeout(this._retileTimer);
+    this.kwinClearTimeout(this._screenTimer);
+    this.kwinClearTimeout(this._reloadNoticeTimer);
 };
 
 HilbertEngine.prototype._init = function() {
     print("[Hilbert] Starting Wayland-First Tiling Manager for Plasma 6...");
-    if (typeof Logger !== "undefined") Logger.info("Main", "Starting Wayland-First Tiling Manager for Plasma 6...");
+    Logger.info("Main", "Starting Wayland-First Tiling Manager for Plasma 6...");
 
     this.debugSteps = [];
     this.configManager = new ConfigManager(_hilbertReadConfigFileFn);
@@ -132,11 +151,8 @@ HilbertEngine.prototype._init = function() {
     this.directionalEngine = new DirectionalEngine(this);
     this.debugSteps.push("Engines");
 
-    this.windowsByOutput = new Map();
-    this.windowOrderMap = new Map();
-    this.closingWindows = new Set();
-    this.animationDuration = this.configManager.getGeneralSettings().animationDuration || 0;
-    this.isPaused = false;
+    this.animationDuration = this.configManager.getGeneralSettings().animationDuration;
+    this._screenSignature = WorkspaceUtils.getScreenSignature();
 
     this.connectSignals();
     this.debugSteps.push("Signals");
@@ -146,7 +162,7 @@ HilbertEngine.prototype._init = function() {
 
     const existing = WorkspaceUtils.getWorkspaceWindows();
     this.debugSteps.push("WindowsExtracted(" + existing.length + ")");
-    if (typeof Logger !== "undefined") Logger.info("Main", "[Hilbert API Check] Extracted " + existing.length + " existing windows from workspace.");
+    Logger.info("Main", `Found ${existing.length} open windows`);
     this._isInitializing = true;
     try {
         for (let i = 0; i < existing.length; i++) {
@@ -156,8 +172,7 @@ HilbertEngine.prototype._init = function() {
         this._isInitializing = false;
     }
 
-    const hasScreens = (typeof workspace !== "undefined" && workspace && workspace.screens && workspace.screens.length > 0);
-    const initDelay = hasScreens ? 16 : 200;
+    const initDelay = workspace.screens && workspace.screens.length > 0 ? 16 : 200;
     this.initTimer = this.kwinSetTimeout(() => {
         this.initTimer = null;
         this.forceRetileImmediate();
@@ -168,10 +183,11 @@ HilbertEngine.prototype._init = function() {
 
 HilbertEngine.prototype.kwinSetTimeout = function(func, delayMs) {
     const self = this;
-    let cancelled = false;
+    let finished = false; // A fired timer goes back to a pool, so cancelling it late could stop someone else's
     const wrapped = () => {
-        if (cancelled || self._destroyed) return;
-        func();
+        if (finished) return;
+        finished = true;
+        if (!self._destroyed) func();
     };
     const setFn = _hilbertSetTimeoutFn || (typeof globalThis !== "undefined" && typeof globalThis._hilbertSetTimeout === "function" ? globalThis._hilbertSetTimeout : null);
     if (setFn) {
@@ -182,7 +198,8 @@ HilbertEngine.prototype.kwinSetTimeout = function(func, delayMs) {
                     _type: "qml",
                     _raw: t,
                     cancel: () => {
-                        cancelled = true;
+                        if (finished) return;
+                        finished = true;
                         if (_hilbertClearTimeoutFn) {
                             try { _hilbertClearTimeoutFn(t); } catch (e) {}
                         } else if (typeof t.cancel === "function") {
@@ -202,7 +219,8 @@ HilbertEngine.prototype.kwinSetTimeout = function(func, delayMs) {
                 _type: "js",
                 _raw: id,
                 cancel: () => {
-                    cancelled = true;
+                    if (finished) return;
+                    finished = true;
                     if (typeof clearTimeout === "function") {
                         try { clearTimeout(id); } catch (e) {}
                     }
@@ -224,7 +242,8 @@ HilbertEngine.prototype.kwinSetTimeout = function(func, delayMs) {
                 _type: "qtimer",
                 _raw: timer,
                 cancel: () => {
-                    cancelled = true;
+                    if (finished) return;
+                    finished = true;
                     try { timer.stop(); timer.deleteLater(); } catch (e) {}
                 }
             };
@@ -247,83 +266,62 @@ HilbertEngine.prototype.kwinClearTimeout = function(handle) {
     } catch (e) {}
 };
 
-HilbertEngine.prototype._trackWindowTimer = function(window, handle) {
-    if (!window || !handle || !this._windowTimers) return handle;
-    let set = this._windowTimers.get(window);
-    if (!set) {
-        set = new Set();
-        this._windowTimers.set(window, set);
+/**
+ * Runs a function once after a delay. A window has one timer per name, so setting it again restarts it,
+ * and all of them end when the window closes.
+ */
+HilbertEngine.prototype._setWindowTimer = function(window, name, delayMs, fn) {
+    this._cancelWindowTimer(window, name);
+    let timers = this._windowTimers.get(window);
+    if (!timers) {
+        timers = new Map();
+        this._windowTimers.set(window, timers);
     }
-    set.add(handle);
-    return handle;
+    timers.set(name, this.kwinSetTimeout(() => {
+        timers.delete(name);
+        fn();
+    }, delayMs));
 };
 
-HilbertEngine.prototype._untrackWindowTimer = function(window, handle) {
-    if (!window || !handle || !this._windowTimers) return;
-    const set = this._windowTimers.get(window);
-    if (set) {
-        set.delete(handle);
-        if (set.size === 0) this._windowTimers.delete(window);
-    }
+HilbertEngine.prototype._hasWindowTimer = function(window, name) {
+    const timers = this._windowTimers.get(window);
+    return !!timers && timers.has(name);
+};
+
+HilbertEngine.prototype._cancelWindowTimer = function(window, name) {
+    if (!this._hasWindowTimer(window, name)) return;
+    const timers = this._windowTimers.get(window);
+    this.kwinClearTimeout(timers.get(name));
+    timers.delete(name);
 };
 
 HilbertEngine.prototype._clearWindowTimers = function(window) {
-    if (!window || !this._windowTimers) return;
-    const set = this._windowTimers.get(window);
-    if (!set) return;
-    for (const h of set) {
-        this.kwinClearTimeout(h);
-    }
+    const timers = this._windowTimers.get(window);
+    if (!timers) return;
+    timers.forEach((handle) => this.kwinClearTimeout(handle));
     this._windowTimers.delete(window);
 };
 
 HilbertEngine.prototype.connectSignals = function() {
-    const self = this;
     this._connectWorkspaceSignal(workspace.windowActivated, (window) => {
-        if (self._destroyed) return;
-        if (window && window.output && window.normalWindow && !self.closingWindows.has(window)) {
-            if (self.registry) {
-                if (self.registry.lastActiveWindow !== window) {
-                    self.registry.previousActiveWindow = self.registry.lastActiveWindow;
-                }
-                self.registry.lastActiveWindow = window;
-            }
-            if (self.isPaused || self._suppressActivateRetile) return;
-
-            if (typeof WorkspaceUtils !== "undefined") {
-                const surfaceId = WorkspaceUtils.computeSurfaceId(window.output, workspace.currentDesktop);
-                const layoutId = self.layoutManager.getActiveLayoutId(surfaceId);
-                const entry = self.registry.getEntry(window);
-                const isMaximized = (typeof window.maximizeMode === "number" && window.maximizeMode !== 0);
-                if (layoutId === "niri-scrollable" && !window._hilbertSpawnDelayActive && !isMaximized && entry && entry.state === "tiled") {
-                    self._retileWindowDesktops(window);
-                }
-            }
+        if (this._destroyed || !this.registry.getEntry(window)) return;
+        this.registry.noteActivated(window);
+        if (!this._canManage(window) || this._suppressActivateRetile || this.registry.getState(window) !== "tiled") return;
+        // Focus scrolls the Niri strip. The other layouts do not depend on it.
+        const surfaceId = WorkspaceUtils.getCurrentSurfaceId(WorkspaceUtils.getWindowOutput(window));
+        if (this.layoutManager.getActiveLayoutId(surfaceId) === "niri-scrollable" && !WorkspaceUtils.isMaximized(window)) {
+            this._retileWindowDesktops(window);
         }
     });
-
-    this._connectWorkspaceSignal(workspace.windowAdded, (window) => {
-        if (self._destroyed) return;
-        self.handleWindowAdded(window);
-    });
-
-    this._connectWorkspaceSignal(workspace.windowRemoved, (window) => {
-        if (self._destroyed) return;
-        self.handleWindowRemoved(window);
-    });
+    this._connectWorkspaceSignal(workspace.windowAdded, (window) => this.handleWindowAdded(window));
+    this._connectWorkspaceSignal(workspace.windowRemoved, (window) => this.handleWindowRemoved(window));
 
     this._connectWorkspaceSignal(workspace.screensChanged, () => {
-        if (self._destroyed) return;
         print("[Hilbert] Screen topology changed. Recomputing layouts...");
-        self.retileAllScreens();
+        this._settleScreens();
     });
-
-    if (typeof workspace.currentDesktopChanged !== "undefined") {
-        this._connectWorkspaceSignal(workspace.currentDesktopChanged, () => {
-            if (self._destroyed || self.isPaused) return;
-            self.forceRetileImmediate();
-        });
-    }
+    this._connectWorkspaceSignal(workspace.currentDesktopChanged, () => this.forceRetileImmediate());
+    this._connectWorkspaceSignal(workspace.currentActivityChanged, () => this.forceRetileImmediate());
 
     // Connect Options.configChanged for standalone/non-QML execution (main.qml handles it when loaded declaratively)
     if (!_hilbertQmlHandlesConfigChanged) {
@@ -331,8 +329,7 @@ HilbertEngine.prototype.connectSignals = function() {
             const optObj = (typeof Options !== "undefined" && Options) ? Options : ((typeof options !== "undefined" && options) ? options : null);
             if (optObj && optObj.configChanged) {
                 this._connectWorkspaceSignal(optObj.configChanged, () => {
-                    if (self._destroyed) return;
-                    self.reloadConfiguration(true, false);
+                    if (!this._destroyed) this.reloadConfiguration(false);
                 });
             }
         } catch (e) {}
@@ -340,200 +337,108 @@ HilbertEngine.prototype.connectSignals = function() {
 };
 
 HilbertEngine.prototype.registerShortcuts = function() {
-    const shortcuts = this.configManager.config.shortcuts || {};
-    const self = this;
+    const add = (id, name, keys, action, arg) => {
+        try {
+            registerShortcut(id, "Hilbert: " + name, keys, () => this.dbusBridge.triggerAction(action, arg));
+        } catch (e) {
+            print(`[Hilbert] Failed to register shortcut '${name}': ${e}`);
+        }
+    };
 
     if (!this._builtinsRegistered) {
         this._builtinsRegistered = true;
-
-        registerShortcut("hilbert_toggle_floating", "Hilbert: Toggle Float", shortcuts["toggle_floating"] || "Meta+Shift+F", function() { self.dbusBridge.triggerAction("toggle_floating"); });
-        registerShortcut("hilbert_toggle_maximize", "Hilbert: Toggle Maximize", shortcuts["toggle_maximize"] || "Meta+F", function() { self.dbusBridge.triggerAction("toggle_maximize"); });
-        registerShortcut("hilbert_toggle_desktop_isolation", "Hilbert: Toggle Desktop Isolation (Per-Desktop Layouts)", shortcuts["toggle_desktop_isolation"] || "Meta+Shift+Space", function() { self.dbusBridge.triggerAction("toggle_desktop_isolation"); });
-        registerShortcut("hilbert_cycle_layout", "Hilbert: Cycle Layout on Current Monitor", shortcuts["cycle_layout"] || "Meta+Space", function() { self.dbusBridge.triggerAction("cycle_layout"); });
-        registerShortcut("hilbert_promote_master", "Hilbert: Promote Active Window to Master Position", shortcuts["promote_master"] || "Meta+Return", function() { self.dbusBridge.triggerAction("promote_master"); });
-
-        registerShortcut("hilbert_focus_left", "Hilbert: Focus Left", shortcuts["focus_left"] || "Meta+H", function() { self.dbusBridge.triggerAction("focus_left"); });
-        registerShortcut("hilbert_focus_right", "Hilbert: Focus Right", shortcuts["focus_right"] || "Meta+R", function() { self.dbusBridge.triggerAction("focus_right"); });
-        registerShortcut("hilbert_focus_up", "Hilbert: Focus Up", shortcuts["focus_up"] || "Meta+K", function() { self.dbusBridge.triggerAction("focus_up"); });
-        registerShortcut("hilbert_focus_down", "Hilbert: Focus Down", shortcuts["focus_down"] || "Meta+J", function() { self.dbusBridge.triggerAction("focus_down"); });
-
-        registerShortcut("hilbert_consume_left", "Hilbert: Consume/Expel Window Left", shortcuts["consume_left"] || "Meta+[", function() { self.dbusBridge.triggerAction("consume_left"); });
-        registerShortcut("hilbert_consume_right", "Hilbert: Consume/Expel Window Right", shortcuts["consume_right"] || "Meta+]", function() { self.dbusBridge.triggerAction("consume_right"); });
-        registerShortcut("hilbert_consume_into_column", "Hilbert: Consume Window Into Column", shortcuts["consume_into_column"] || "Meta+,", function() { self.dbusBridge.triggerAction("consume_into_column"); });
-        registerShortcut("hilbert_scroll_left", "Hilbert: Scroll Columns Left (Niri)", shortcuts["scroll_left"] || "Meta+;", function() { self.dbusBridge.triggerAction("scroll_left"); });
-        registerShortcut("hilbert_scroll_right", "Hilbert: Scroll Columns Right (Niri)", shortcuts["scroll_right"] || "Meta+'", function() { self.dbusBridge.triggerAction("scroll_right"); });
-
-        registerShortcut("hilbert_move_left", "Hilbert: Move Focused Window Left", shortcuts["move_left"] || "Meta+Shift+H", function() { self.dbusBridge.triggerAction("move_left"); });
-        registerShortcut("hilbert_move_right", "Hilbert: Move Focused Window Right", shortcuts["move_right"] || "Meta+Shift+R", function() { self.dbusBridge.triggerAction("move_right"); });
-        registerShortcut("hilbert_move_up", "Hilbert: Move Focused Window Up", shortcuts["move_up"] || "Meta+Shift+K", function() { self.dbusBridge.triggerAction("move_up"); });
-        registerShortcut("hilbert_move_down", "Hilbert: Move Focused Window Down", shortcuts["move_down"] || "Meta+Shift+J", function() { self.dbusBridge.triggerAction("move_down"); });
-
-        registerShortcut("hilbert_togglesplit", "Hilbert: Toggle Dwindle Split Direction", shortcuts["togglesplit"] || "Meta+Y", function() { self.dbusBridge.triggerAction("togglesplit"); });
-        registerShortcut("hilbert_pseudotile", "Hilbert: Toggle Pseudo-Tiling Mode", shortcuts["pseudotile"] || "Meta+P", function() { self.dbusBridge.triggerAction("pseudotile"); });
-
-        registerShortcut("hilbert_increase_width", "Hilbert: Increase Window Width", shortcuts["increase_width"] || "Meta+Ctrl+R", function() { self.dbusBridge.triggerAction("increase_width"); });
-        registerShortcut("hilbert_decrease_width", "Hilbert: Decrease Window Width", shortcuts["decrease_width"] || "Meta+Ctrl+H", function() { self.dbusBridge.triggerAction("decrease_width"); });
-        registerShortcut("hilbert_increase_height", "Hilbert: Increase Window Height", shortcuts["increase_height"] || "Meta+Ctrl+K", function() { self.dbusBridge.triggerAction("increase_height"); });
-        registerShortcut("hilbert_decrease_height", "Hilbert: Decrease Window Height", shortcuts["decrease_height"] || "Meta+Ctrl+J", function() { self.dbusBridge.triggerAction("decrease_height"); });
-        registerShortcut("hilbert_reload_config", "Hilbert: Hot-Reload Configuration", shortcuts["reload_config"] || "Meta+Ctrl+Shift+R", function() { self.reloadConfiguration(true); });
-        registerShortcut("hilbert_toggle_pause", "Hilbert: Pause Tiling Engine", shortcuts["toggle_pause"] || "Meta+Shift+P", function() { self.dbusBridge.triggerAction("toggle_pause"); });
-    }
-
-    // Diff and update custom shortcuts cleanly on every hot-reload
-    const customBindings = this.configManager.config.customBindings || [];
-    const nextCustomIds = new Set();
-    for (let i = 0; i < customBindings.length; i++) {
-        const cb = customBindings[i];
-        if (!cb || !cb.id) continue;
-        nextCustomIds.add(cb.id);
-        try {
-            registerShortcut(
-                cb.id,
-                cb.name,
-                "",
-                function() {
-                    self.dbusBridge.triggerAction(cb.action);
-                }
-            );
-        } catch (e) {
-            print(`[Hilbert] Failed to register custom shortcut '${cb.name}': ${e}`);
-        }
-    }
-
-    // Destroy custom shortcuts that were deleted since the previous reload
-    if (this._registeredCustomShortcutIds) {
-        for (const oldId of this._registeredCustomShortcutIds) {
-            if (!nextCustomIds.has(oldId) && _hilbertUnregisterShortcutFn) {
-                try { _hilbertUnregisterShortcutFn(oldId); } catch (e) {}
-            }
-        }
-    }
-    this._registeredCustomShortcutIds = nextCustomIds;
-};
-
-HilbertEngine.prototype.showNotification = function(text) {
-    // Keybind notifications intentionally disabled
-};
-
-HilbertEngine.prototype.cycleLayout = function() {
-    if (this.isPaused) return;
-    const screen = workspace.activeScreen || (workspace.screens && workspace.screens.length > 0 ? workspace.screens[0] : null);
-    if (!screen || !workspace.currentDesktop) return;
-    const surfaceId = WorkspaceUtils.computeSurfaceId(screen, workspace.currentDesktop);
-    this.layoutManager.cycleNextLayout(surfaceId, screen, workspace.currentDesktop);
-    this.retileSurface(screen, workspace.currentDesktop);
-};
-
-HilbertEngine.prototype.toggleDesktopIsolation = function() {
-    if (this.isPaused) return;
-    const screens = (typeof workspace !== "undefined" && workspace.screens) ? workspace.screens : [];
-    const curDesktop = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-
-    // Snapshot active layout IDs and per-surface states under the OLD key scheme
-    const snapshots = [];
-    for (let i = 0; i < screens.length; i++) {
-        const scr = screens[i];
-        if (!scr) continue;
-        const oldSid = WorkspaceUtils.computeSurfaceId(scr, curDesktop);
-        const layoutId = this.layoutManager.getActiveLayoutId(oldSid);
-        snapshots.push({ screen: scr, oldSid: oldSid, layoutId: layoutId });
-    }
-
-    WorkspaceUtils.perDesktopIsolation = !WorkspaceUtils.perDesktopIsolation;
-
-    const newSids = new Map();
-    for (let i = 0; i < snapshots.length; i++) {
-        const snap = snapshots[i];
-        const newSid = WorkspaceUtils.computeSurfaceId(snap.screen, curDesktop);
-        newSids.set(snap.oldSid, newSid);
-    }
-
-    // Migrate active surface layouts & prune orphaned entries across LayoutManager and all LayoutEngines
-    this.layoutManager.migrateSurfaces(snapshots, newSids);
-
-    if (this.windowOrderMap) {
-        const nextOrder = new Map();
-        for (let i = 0; i < snapshots.length; i++) {
-            const snap = snapshots[i];
-            const newSid = newSids.get(snap.oldSid);
-            if (this.windowOrderMap.has(snap.oldSid)) {
-                nextOrder.set(newSid, this.windowOrderMap.get(snap.oldSid));
-            }
-        }
-        this.windowOrderMap = nextOrder;
-    }
-
-    this.forceRetileImmediate();
-};
-
-HilbertEngine.prototype.reloadConfiguration = function(force = true, explicit = true) {
-    const now = Date.now();
-    const res = this.configManager.reloadFromKWin(force);
-    // Ignore no-op automatic Options.configChanged signals (e.g. unrelated KWin settings) to avoid wasted retiles/log spam
-    if (!explicit && !res.changed && !res.rulesChanged) {
-        return;
-    }
-    if (this._lastConfigReloadMs && (now - this._lastConfigReloadMs) < 80 && !res.changed && !res.rulesChanged) {
-        return;
-    }
-    this._lastConfigReloadMs = now;
-
-    print("[Hilbert] Executing supercharged hot-reload of all configurations and window rules...");
-    if (this.ruleEngine && typeof this.ruleEngine.invalidateCache === "function") {
-        this.ruleEngine.invalidateCache();
-    }
-    this.registerShortcuts();
-    const genSettings = this.configManager.getGeneralSettings();
-    this.animationDuration = typeof genSettings.animationDuration === "number" ? genSettings.animationDuration : 0;
-
-    if (this.layoutManager && this.layoutManager.layouts) {
-        this.layoutManager.layouts.forEach(layout => {
-            if (layout && typeof layout.reloadConfig === "function") {
-                layout.reloadConfig();
-            }
+        const keys = this.configManager.config.shortcuts;
+        Object.keys(BUILTIN_SHORTCUTS).forEach((action) => {
+            add("hilbert_" + action, BUILTIN_SHORTCUTS[action], String(keys[action] || ""), action);
         });
     }
 
-    // Re-evaluate open windows against updated rules while respecting explicit user float/tile overrides
-    const allWin = WorkspaceUtils.getWorkspaceWindows();
-    const affectedOutputs = new Set();
-    for (let i = 0; i < allWin.length; i++) {
-        const w = allWin[i];
-        if (!w || !w.normalWindow || w.specialWindow || w.lockScreen || w.splash || w.dock || w.fullScreen) continue;
-        const entry = this.registry.getEntry(w);
-        const action = this.ruleEngine.evaluateWindow(w);
-        const currentState = entry ? entry.state : "ignored";
-        const isCurrentlyTiled = (currentState === "tiled");
-
-        // Never clobber a window the user explicitly floated/tiled via Meta+Shift+F unless a new ignore rule matches it
-        if (entry && entry.userOverridden && action !== "ignore") {
-            continue;
-        }
-
-        if (action === "ignore" || action === "float") {
-            if (isCurrentlyTiled) {
-                print(`[Hilbert] Hot-reload: untiling window '${w.caption || w.resourceClass}' (${action})`);
-                this.registry.setState(w, action === "float" ? "floating" : "ignored");
-                TileNodeUtils.untileWindow(w);
-                if (w.output) affectedOutputs.add(w.output);
-            }
-        } else if (action === "tile") {
-            if (!isCurrentlyTiled && !w.minimized && !this.closingWindows.has(w)) {
-                print(`[Hilbert] Hot-reload: tiling window '${w.caption || w.resourceClass}'`);
-                this.registry.setState(w, "tiled");
-                if (w.output) affectedOutputs.add(w.output);
-            }
-        }
+    // Custom shortcuts can change with every hot-reload
+    const bindings = this.configManager.config.customBindings;
+    const ids = new Set();
+    for (let i = 0; i < bindings.length; i++) {
+        ids.add(bindings[i].id);
+        add(bindings[i].id, bindings[i].name, "", bindings[i].action, bindings[i].arg);
     }
+    this._registeredCustomShortcutIds.forEach((id) => {
+        if (!ids.has(id) && _hilbertUnregisterShortcutFn) _hilbertUnregisterShortcutFn(id);
+    });
+    this._registeredCustomShortcutIds = ids;
+};
 
-    if (affectedOutputs.size > 0) {
-        affectedOutputs.forEach(output => this.retileScreen(output));
-    } else {
-        this.retileAllScreens();
+HilbertEngine.prototype.cycleLayout = function() {
+    const output = workspace.activeScreen;
+    if (output && this._canRetile() && this.layoutManager.cycleNextLayout(output)) this.retileScreen(output);
+};
+
+HilbertEngine.prototype.setLayout = function(layoutId) {
+    const output = workspace.activeScreen;
+    if (output && this._canRetile() && this.layoutManager.setActiveLayoutId(layoutId, output)) this.retileScreen(output);
+};
+
+HilbertEngine.prototype.toggleDesktopIsolation = function() {
+    if (!this._canRetile()) return;
+    const screens = workspace.screens;
+    const oldIds = [];
+    for (let i = 0; i < screens.length; i++) oldIds.push(WorkspaceUtils.getCurrentSurfaceId(screens[i]));
+
+    WorkspaceUtils.perDesktopIsolation = !WorkspaceUtils.perDesktopIsolation;
+    const newIds = new Map();
+    for (let i = 0; i < screens.length; i++) newIds.set(oldIds[i], WorkspaceUtils.getCurrentSurfaceId(screens[i]));
+
+    this.layoutManager.migrateSurfaces(newIds);
+    this.windowOrderMap.clear();
+    this.forceRetileImmediate();
+};
+
+HilbertEngine.prototype.togglePause = function() {
+    this.isPaused = !this.isPaused;
+    print(`[Hilbert] Tiling ${this.isPaused ? "paused" : "resumed"}`);
+    if (this.isPaused) {
+        this.kwinClearTimeout(this._screenTimer);
+        this._screenTimer = null;
+        this._screensSettling = false;
+        return;
     }
-    if (typeof Logger !== "undefined") {
-        Logger.info("Config", "Supercharged hot-reload completed successfully.");
+    // Windows and monitors may have changed in the meantime
+    this._screenSignature = WorkspaceUtils.getScreenSignature();
+    this.registry.windows.forEach((entry, window) => {
+        if (window.output) entry.homeOutput = window.output.name;
+    });
+    this._resyncWindows();
+    this.forceRetileImmediate();
+};
+
+/** @param {boolean} [explicit] False if KWin only reported that some setting changed */
+HilbertEngine.prototype.reloadConfiguration = function(explicit = true) {
+    const changed = this.configManager.reloadFromKWin();
+    // KWin also reports changes to settings that are not ours, and often reports one change twice
+    const now = Date.now();
+    if (!changed && (!explicit || now - this._lastConfigReloadMs < 80)) return;
+    this._lastConfigReloadMs = now;
+
+    print("[Hilbert] Executing supercharged hot-reload of all configurations and window rules...");
+    if (explicit && !changed && !this.configManager.readsRulesFile) this._explainMissingChanges();
+    this.animationDuration = this.configManager.getGeneralSettings().animationDuration;
+    this.registerShortcuts();
+    if (!this.isPaused) {
+        this._resyncWindows();
+        this.retileAll();
     }
+    Logger.info("Config", "Supercharged hot-reload completed successfully.");
+};
+
+/**
+ * KWin does not let scripts read rules.json, so its changes arrive through hilbert-osd or the tray. If a reload
+ * finds nothing new and nothing arrived shortly before or after it either, tell the user why.
+ */
+HilbertEngine.prototype._explainMissingChanges = function() {
+    this.kwinClearTimeout(this._reloadNoticeTimer);
+    this._reloadNoticeTimer = this.kwinSetTimeout(() => {
+        this._reloadNoticeTimer = null;
+        if (!_hilbertShowMessageFn || Date.now() - this.configManager.lastChangeMs < RECENT_CHANGE_MS) return;
+        _hilbertShowMessageFn("Hilbert: nothing new to load. If you just changed rules.json, check that hilbert-osd is running.");
+    }, RELOAD_NOTICE_MS);
 };
 
 applyEngineInput(HilbertEngine);
@@ -585,6 +490,7 @@ export function startHilbert(api) {
     }
     _hilbertUnregisterShortcutFn = typeof api.unregisterShortcut === "function" ? api.unregisterShortcut : null;
     _hilbertReadConfigFileFn = typeof api.readConfigFile === "function" ? api.readConfigFile : null;
+    _hilbertShowMessageFn = typeof api.showMessage === "function" ? api.showMessage : null;
     _hilbertQmlHandlesConfigChanged = !!api.qmlHandlesConfigChanged;
 
     if (api.setTimeout) {
