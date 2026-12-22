@@ -1,6 +1,6 @@
-# Hilbert Configuration, D-Bus Action Bridge & Safety Loop
+# Hilbert Configuration, Rules & Actions
 
-This document details the JSON configuration parser, window rule engine, D-Bus IPC dispatcher, and QML safety revert dialog implemented in **Step 3** (`/src/config/`, `/src/ipc/`, and `/src/ui/`).
+How settings reach the KWin script, how windows are classified, and how actions are dispatched. The user's view of the same things is in [Hilbert.md](Hilbert.md).
 
 ---
 
@@ -8,104 +8,67 @@ This document details the JSON configuration parser, window rule engine, D-Bus I
 
 ```mermaid
 graph TD
-    subgraph IPC [D-Bus / Shortcuts]
-        DBus[D-Bus Interface: org.kde.kwin.hilbert]
-        Hotkeys[Global Shortcuts Meta+Shift+F / Meta+Space]
-    end
-
-    subgraph Config [Config & Rules Engine]
-        JSON[~/.config/hilbert/config.json]
-        ConfigMgr[ConfigManager.js]
-        Rules[WindowRuleEngine.js]
-    end
-
-    subgraph UI [QML Overlay]
-        Revert[RevertDialog.qml 15s Countdown]
-    end
-
-    JSON --> ConfigMgr
-    ConfigMgr --> Rules
-    DBus -- triggerAction() --> ConfigMgr
-    Hotkeys --> ConfigMgr
-    ConfigMgr -- testing layout --> Revert
-    Revert -- timeout / revertConfirmed --> ConfigMgr
+    Rules[~/.config/hilbert/rules.json] -- on save --> OSD[hilbert-osd]
+    Rules -- on Apply --> Tray[hilbert-tray]
+    KCM[System Settings] --> Kwinrc
+    OSD -- copy --> Kwinrc[kwinrc, group Script-org.kde.kwin.hilbert]
+    Tray --> Kwinrc
+    Kwinrc -- options.configChanged --> ConfigMgr[ConfigManager.js]
+    ConfigMgr --> RuleEngine[WindowRuleEngine.js]
+    Keys[Global shortcuts, invokeShortcut] --> Bridge[DBusBridge.js]
+    Bridge -- actions --> Engine[main.js]
+    ConfigMgr --> Engine
+    RuleEngine --> Engine
 ```
 
 ---
 
-## 1. JSON Configuration Format (`ConfigManager.js`)
+## 1. Settings (`ConfigManager.js`)
 
-Hilbert stores its configuration in JSON structure:
+Three sources are merged in this order, and the last one wins:
+1. The defaults in `ConfigManager.js`. `contents/config/main.xml` holds the same defaults for System Settings.
+2. `kwinrc`, group `[Script-org.kde.kwin.hilbert]`, written by System Settings and the tray.
+3. `rules.json`: `general`, `monitors`, `rules` and `rulesConfig`.
 
-```json
-{
-  "version": "1.0",
-  "general": {
-    "defaultLayout": "dwindle",
-    "padding": 8,
-    "revertTimeoutSeconds": 15
-  },
-  "monitors": {
-    "DP-1": {
-      "layout": "niri-scrollable"
-    }
-  },
-  "rules": [
-    {
-      "match": { "resourceClass": "krunner" },
-      "action": "ignore"
-    },
-    {
-      "match": { "resourceClass": "org.kde.spectacle" },
-      "action": "float"
-    }
-  ],
-  "shortcuts": {
-    "toggle_floating": "Meta+Shift+F",
-    "cycle_layout": "Meta+Space",
-    "promote_master": "Meta+Return"
-  }
-}
-```
+Every value is checked against the type and range in `GENERAL_SETTINGS` or `GAP_SETTINGS`, whichever source it comes from.
+
+KWin does not let scripts read files, so the script normally sees `rules.json` as a copy in the `kwinrc` key `externalRulesJson`. `hilbert-osd` updates that copy when the file changes, and the tray does so on **Apply**. Both check that the file is valid JSON first and report a mistake. Only if KWin was started with `QML_XHR_ALLOW_FILE_READ=1` does the script read the file itself.
+
+A reload that finds no difference does nothing, so it does not matter how often KWin reports a change.
 
 ---
 
 ## 2. Window Rule Engine (`WindowRuleEngine.js`)
 
-When `workspace.windowAdded` fires, `WindowRuleEngine.evaluateWindow(window)` inspects:
-1. Standard window attributes (`!window.normalWindow`, `window.splash`, etc. -> `"ignore"`).
-2. The user-defined JSON matching rules (`window.resourceClass`, `window.caption`, `window.dialog`).
-3. Returns `"tile"`, `"float"`, or `"ignore"`.
+`evaluateWindow(window)` returns `"tile"`, `"float"` or `"ignore"`. The first of these that applies wins:
+1. System components (panels, popups, lock screen, KRunner, ...) are ignored.
+2. The user's rules from `rules.json`, in their order.
+3. The exclusion lists for window classes and titles: ignored.
+4. The built-in rules, which float dialogs.
+5. Modal, transient and fixed-size windows float.
+6. Everything else is tiled.
+
+Rules are compiled once per change of the settings. A rule with an invalid pattern, an unknown condition or an unknown action is skipped with a message in the log, because it would otherwise match too much. Windows are evaluated again when their class, title or type changes.
 
 ---
 
-## 3. D-Bus IPC Bridge (`DBusBridge.js`)
+## 3. Actions (`DBusBridge.js`)
 
-Enables external tools, custom hotkeys, or terminal scripts to invoke dynamic actions:
+`DBusBridge.triggerAction(action, argument)` runs an action by its name, for the built-in shortcuts as well as for custom ones. [Hilbert.md](Hilbert.md#3-shortcuts--actions) lists all actions.
 
-### Registered Actions
-- **`toggle_floating`**: Toggles active window between `tile = target` and `tile = null`.
-- **`cycle_layout`**: Switches the active monitor to the next layout in sequence.
-- **`set_layout <layoutId>`**: Explicitly sets layout (`dwindle`, `niri-scrollable`, `master-stack`, `floating`).
-- **`set_padding <px>`**: Updates gap padding dynamically.
-- **`reload_config`**: Reloads configuration JSON from disk.
-
----
-
-## 4. QML Keep/Revert Safety Dialog (`RevertDialog.qml`)
-
-When a user applies a risky display or layout configuration, Hilbert displays `RevertDialog.qml`:
-- Starts a 15-second `Timer` countdown (`countdownTimer`).
-- If the user clicks **"Keep Changes"**, the configuration is persisted.
-- If the countdown reaches `0` or the user clicks **"Revert Now"**, Hilbert rolls back to the previous layout state automatically.
+KWin 6 scripts cannot offer a D-Bus interface of their own. From outside, trigger the action's shortcut instead:
+```bash
+qdbus6 org.kde.kglobalaccel /component/kwin invokeShortcut hilbert_cycle_layout
+```
 
 ---
 
 ## File Reference Table
 
-| Module | Absolute File Path | Description |
+| Module | File | Description |
 | :--- | :--- | :--- |
-| **Config Manager** | [`src/script/config/ConfigManager.js`](../src/script/config/ConfigManager.js) | JSON config defaults, parser, validation |
-| **Rule Engine** | [`src/script/config/WindowRuleEngine.js`](../src/script/config/WindowRuleEngine.js) | Evaluates app windows (`tile`, `float`, `ignore`) |
-| **D-Bus Bridge** | [`src/bridge/DBusBridge.js`](../src/bridge/DBusBridge.js) | Action dispatcher for external IPC commands |
-| **Revert Dialog** | [`src/tray/RevertDialog.qml`](../src/tray/RevertDialog.qml) | 15-second countdown modal safety overlay |
+| **Config Manager** | [`src/script/config/ConfigManager.js`](../src/script/config/ConfigManager.js) | Defaults, merging, validation, custom shortcuts |
+| **Rule Engine** | [`src/script/config/WindowRuleEngine.js`](../src/script/config/WindowRuleEngine.js) | Decides between `tile`, `float` and `ignore` |
+| **Action Bridge** | [`src/bridge/DBusBridge.js`](../src/bridge/DBusBridge.js) | Runs actions by name |
+| **OSD Service** | [`src/osd/hilbert-osd`](../src/osd/hilbert-osd) | Passes `rules.json` on, logs, alerts, watchdog |
+| **Tray** | [`src/tray/hilbert_gui.py`](../src/tray/hilbert_gui.py) | Tray icon and settings window |

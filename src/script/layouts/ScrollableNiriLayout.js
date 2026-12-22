@@ -2,414 +2,347 @@
 // SPDX-FileCopyrightText: 2026 Direktor Contributors (upstream base)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+/**
+ * ============================================================================
+ * Hilbert: Scrollable Columns Layout Engine (Niri style)
+ * ============================================================================
+ * An endless strip of columns seen through the monitor as a sliding viewport.
+ * NiriGrid holds the columns, NiriViewport the width and scroll math.
+ * KWin cannot clip a window at a monitor's edge, so on a side with another
+ * monitor a column is narrowed to the part that fits, or parked out of sight.
+ */
+
 import { LayoutEngine } from "../core/LayoutEngine.js";
 import { WorkspaceUtils } from "../utils/WorkspaceUtils.js";
 import { GeometryUtils } from "../utils/GeometryUtils.js";
-import { WindowFilter } from "../utils/WindowFilter.js";
 import { NiriGrid } from "./niri/NiriGrid.js";
 import { NiriViewport } from "./niri/NiriViewport.js";
+
+const NIRI_MIN_VISIBLE_WIDTH = 160; // A narrower strip of a column is parked instead of shown
+const NIRI_PARK_DISTANCE = 100; // Keeps the shadow of a parked window off the monitor
+
+function rectsOverlap(a, b) {
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
 
 export class ScrollableNiriLayout extends LayoutEngine {
     constructor() {
         super("niri-scrollable", "Scrollable Columns (Niri)");
-        this.scrollOffsets = new Map();
-        this.gridStates = new Map();
-        this._manualScrollTargets = new Map();
+        this.gridStates = new Map(); // surfaceId -> NiriGrid
+        this.scrollOffsets = new Map(); // surfaceId -> pixels
+        this._manualScrollTargets = new Map(); // surfaceId -> { col, scrollPx }, used by the next layout pass
     }
 
-    _getGrid(stateKey) {
-        let grid = this.gridStates.get(stateKey);
-        if (!grid) {
-            grid = new NiriGrid();
-            this.gridStates.set(stateKey, grid);
-        }
-        return grid;
+    getSurfaceMaps() {
+        return [this.gridStates, this.scrollOffsets];
     }
 
-    _getGaps() {
-        let gaps = { outerTop: 8, outerBottom: 8, outerLeft: 8, outerRight: 8, innerVert: 8, innerHoriz: 8 };
-        if (this.engine && this.engine.configManager && typeof this.engine.configManager.getGapsForLayout === "function") {
-            gaps = this.engine.configManager.getGapsForLayout(this.id) || gaps;
-        }
+    _getWidthSettings() {
+        const gen = this.getSettings();
+        const mode = gen.niriSizingMode;
+        if (mode === 0) return { sizingMode: 0, widthOne: 1.0, widthTwo: 0.5, widthThree: 0.4 };
+        if (mode === 1) return { sizingMode: 1, widthOne: 0.65, widthTwo: 0.5, widthThree: 0.4 };
         return {
-            outerTop: Math.max(0, typeof gaps.outerTop === "number" && isFinite(gaps.outerTop) ? gaps.outerTop : 8),
-            outerBottom: Math.max(0, typeof gaps.outerBottom === "number" && isFinite(gaps.outerBottom) ? gaps.outerBottom : 8),
-            outerLeft: Math.max(0, typeof gaps.outerLeft === "number" && isFinite(gaps.outerLeft) ? gaps.outerLeft : 8),
-            outerRight: Math.max(0, typeof gaps.outerRight === "number" && isFinite(gaps.outerRight) ? gaps.outerRight : 8),
-            innerVert: Math.max(0, typeof gaps.innerVert === "number" && isFinite(gaps.innerVert) ? gaps.innerVert : 8),
-            innerHoriz: Math.max(0, typeof gaps.innerHoriz === "number" && isFinite(gaps.innerHoriz) ? gaps.innerHoriz : 8)
+            sizingMode: 2,
+            widthOne: gen.niriWidthOne / 100,
+            widthTwo: gen.niriWidthTwo / 100,
+            widthThree: gen.niriWidthThree / 100
         };
     }
 
-    _getWidthSettings(gen) {
-        const sizingMode = typeof gen.niriSizingMode === "number" ? gen.niriSizingMode : 0;
-        if (sizingMode === 0) {
-            return { sizingMode: 0, widthOne: 1.0, widthTwo: 0.5, widthThree: 0.4 };
-        }
-        if (sizingMode === 1) {
-            return { sizingMode: 1, widthOne: 0.65, widthTwo: 0.5, widthThree: 0.4 };
-        }
-        const w1 = typeof gen.niriWidthOne === "number" ? Math.max(10, Math.min(100, gen.niriWidthOne)) / 100 : 1.0;
-        const w2 = typeof gen.niriWidthTwo === "number" ? Math.max(10, Math.min(100, gen.niriWidthTwo)) / 100 : 0.5;
-        const w3 = typeof gen.niriWidthThree === "number" ? Math.max(10, Math.min(100, gen.niriWidthThree)) / 100 : 0.4;
-        return { sizingMode: 2, widthOne: w1, widthTwo: w2, widthThree: w3 };
+    _findActiveColumn(columns) {
+        const active = workspace.activeWindow;
+        return active ? columns.findIndex((col) => col.visible.indexOf(active) !== -1) : -1;
     }
 
-    applyLayout(rootTile, windows, output, surfaceId = null) {
-        const stateKey = surfaceId || WorkspaceUtils.computeSurfaceId(output, typeof workspace !== "undefined" ? workspace.currentDesktop : null);
-        if (!windows || windows.length === 0 || !output) {
-            if (stateKey) {
-                this.scrollOffsets.delete(stateKey);
-                this.gridStates.delete(stateKey);
-                this._manualScrollTargets.delete(stateKey);
-            }
-            return;
+    // --- Staying on the own monitor ---
+
+    /** True if KWin would show any part of this column on another monitor, or count it as being there. */
+    _reachesOtherScreen(x, width, safeArea, output) {
+        const screens = workspace.screens;
+        const column = { x: x, y: safeArea.y, width: width, height: safeArea.height };
+        for (let i = 0; i < screens.length; i++) {
+            if (screens[i].name !== output.name && rectsOverlap(column, screens[i].geometry)) return true;
+        }
+        const centerX = x + width / 2;
+        return WorkspaceUtils.getNearestScreen(centerX, safeArea.y).name !== output.name ||
+            WorkspaceUtils.getNearestScreen(centerX, safeArea.y + safeArea.height).name !== output.name;
+    }
+
+    /** Finds a place next to the monitor where a window is invisible but still belongs to it, or null. */
+    _findParkingSpot(width, height, output) {
+        const geo = output.geometry;
+        const midX = geo.x + Math.floor((geo.width - width) / 2);
+        const midY = geo.y + Math.floor((geo.height - height) / 2);
+        const spots = [
+            { x: midX, y: geo.y + geo.height + NIRI_PARK_DISTANCE },
+            { x: midX, y: geo.y - height - NIRI_PARK_DISTANCE },
+            { x: geo.x - width - NIRI_PARK_DISTANCE, y: midY },
+            { x: geo.x + geo.width + NIRI_PARK_DISTANCE, y: midY }
+        ];
+        const screens = workspace.screens;
+        for (let i = 0; i < spots.length; i++) {
+            const rect = { x: spots[i].x, y: spots[i].y, width: width, height: height };
+            let free = WorkspaceUtils.getNearestScreen(rect.x + width / 2, rect.y + height / 2).name === output.name;
+            for (let s = 0; s < screens.length && free; s++) free = !rectsOverlap(rect, screens[s].geometry);
+            if (free) return rect;
+        }
+        return null;
+    }
+
+    /**
+     * Horizontal position and size a column gets on screen.
+     * @returns {{x: number, width: number, parked: boolean}}
+     */
+    _fitColumn(x, width, minWidth, safeArea, output) {
+        if (workspace.screens.length < 2 || !this._reachesOtherScreen(x, width, safeArea, output)) {
+            return { x: x, width: width, parked: false };
+        }
+        const left = Math.max(x, safeArea.x);
+        const right = Math.min(x + width, safeArea.x + safeArea.width);
+        if (right - left >= Math.max(minWidth, NIRI_MIN_VISIBLE_WIDTH)) {
+            return { x: left, width: right - left, parked: false };
+        }
+        // If the window has to stay on screen after all, keep it inside the monitor, behind the active one
+        const inside = Math.max(safeArea.x, Math.min(x, safeArea.x + safeArea.width - width));
+        return { x: inside, width: width, parked: true };
+    }
+
+    // --- Layout pass ---
+
+    applyLayout(rootTile, windows, output, surfaceId, away = []) {
+        let grid = this.gridStates.get(surfaceId);
+        if (!grid) {
+            grid = new NiriGrid();
+            this.gridStates.set(surfaceId, grid);
+        }
+        grid.sync(windows, away);
+        if (grid.columns.length === 0) {
+            this.scrollOffsets.delete(surfaceId);
+            this.gridStates.delete(surfaceId);
+            this._manualScrollTargets.delete(surfaceId);
+        }
+        if (windows.length === 0) return;
+
+        const gaps = this.getGaps();
+        const safeArea = this.getSafeArea(output, windows[0]);
+        const gen = this.getSettings();
+
+        grid.enforceVerticalFit(safeArea.height, gaps.innerVert);
+        const columns = grid.getVisibleColumns();
+        const ws = this._getWidthSettings();
+        const widths = NiriViewport.calculateColumnWidths(columns, safeArea, ws, gaps.innerHoriz, this.engine.registry);
+
+        const lefts = new Array(columns.length);
+        let contentWidth = 0;
+        for (let c = 0; c < columns.length; c++) {
+            lefts[c] = contentWidth + (c > 0 ? gaps.innerHoriz : 0);
+            contentWidth = lefts[c] + widths[c];
         }
 
-        const area = WorkspaceUtils.getUsableArea(output, windows[0]);
-        const gaps = this._getGaps();
-        const safeArea = GeometryUtils.computeSafeArea(area, gaps);
-
-        const gen = (this.engine && this.engine.configManager && typeof this.engine.configManager.getGeneralSettings === "function")
-            ? this.engine.configManager.getGeneralSettings() : {};
-        const scrollMode = gen.niriScrollingMode || 0;
-        const edgeClamping = gen.niriEdgeClamping === true;
-
-        const grid = this._getGrid(stateKey);
-        grid.syncWindows(windows);
-
-        // Build O(1) collision-proof lookup map once for this layout pass
-        const winById = new Map();
-        for (let i = 0; i < windows.length; i++) {
-            winById.set(grid.getWindowId(windows[i]), windows[i]);
-        }
-
-        // Drain any pending custom actions stamped on ANY window (not only activeWindow)
-        for (let i = 0; i < windows.length; i++) {
-            const w = windows[i];
-            if (w && w._hilbertPendingNiriAction) {
-                const pendingAction = w._hilbertPendingNiriAction;
-                w._hilbertPendingNiriAction = null;
-                grid.applyAction(pendingAction, w, safeArea, gaps.innerVert, winById);
-            }
-        }
-
-        // Automatically split columns whose hard minSize.height values exceed safeArea.height
-        grid.enforceVerticalFit(safeArea.height, gaps.innerVert, winById);
-
-        const ws = this._getWidthSettings(gen);
-        const registry = this.engine ? this.engine.registry : null;
-        const colWidths = NiriViewport.calculateColumnWidths(
-            grid, windows, safeArea, ws.widthOne, ws.widthTwo, ws.widthThree,
-            gaps.innerHoriz, ws.sizingMode, winById, registry
-        );
-
-        let activeColIdx = -1;
-        if (typeof workspace !== "undefined" && workspace.activeWindow) {
-            const actId = grid.getWindowId(workspace.activeWindow);
-            for (let c = 0; c < grid.columns.length; c++) {
-                if (grid.columns[c].windowIds.indexOf(actId) !== -1) {
-                    activeColIdx = c;
-                    break;
-                }
-            }
-        }
-
-        let currentScrollPx = this.scrollOffsets.get(stateKey) || 0;
-        const manualTarget = this._manualScrollTargets.get(stateKey);
-        if (manualTarget) {
-            this._manualScrollTargets.delete(stateKey);
-        }
-
-        if (manualTarget && manualTarget.col === activeColIdx) {
-            currentScrollPx = manualTarget.scrollPx;
-        } else if (activeColIdx !== -1) {
-            let activeWinLeft = 0;
-            for (let i = 0; i < activeColIdx; i++) {
-                activeWinLeft += colWidths[i] + gaps.innerHoriz;
-            }
-            const activeWinWidth = colWidths[activeColIdx];
-            const defaultW = Math.floor(safeArea.width * ws.widthThree);
-            currentScrollPx = NiriViewport.calculateScrollOffset(
-                scrollMode, edgeClamping, currentScrollPx,
-                activeWinLeft, activeWinWidth, safeArea.width,
-                defaultW, gaps.innerHoriz, grid.columns.length, activeColIdx
+        const activeIdx = this._findActiveColumn(columns);
+        const manual = this._manualScrollTargets.get(surfaceId);
+        this._manualScrollTargets.delete(surfaceId);
+        let scrollPx = this.scrollOffsets.get(surfaceId) || 0;
+        if (manual && manual.col === activeIdx) {
+            scrollPx = manual.scrollPx;
+        } else if (activeIdx !== -1) {
+            scrollPx = NiriViewport.calculateScrollOffset(
+                gen.niriScrollingMode, gen.niriEdgeClamping, scrollPx, lefts[activeIdx], widths[activeIdx], safeArea.width,
+                Math.floor(safeArea.width * ws.widthThree), gaps.innerHoriz, columns.length, activeIdx
             );
+        } else {
+            // Nothing to follow, e.g. the focus is on another monitor: just never scroll past the last column
+            const last = columns.length - 1;
+            const first = (widths[0] - safeArea.width) / 2;
+            scrollPx = Math.round(Math.max(first, Math.min(scrollPx, lefts[last] + (widths[last] - safeArea.width) / 2)));
         }
+        scrollPx = NiriViewport.applyGracefulClamping(scrollPx, contentWidth, safeArea.width, gen.niriEdgeClamping, gen.niriScrollingMode);
+        this.scrollOffsets.set(surfaceId, scrollPx);
 
-        let totalContentWidth = grid.columns.length > 1 ? (grid.columns.length - 1) * gaps.innerHoriz : 0;
-        for (let i = 0; i < colWidths.length; i++) totalContentWidth += colWidths[i];
-        currentScrollPx = NiriViewport.applyGracefulClamping(currentScrollPx, totalContentWidth, safeArea.width, edgeClamping, scrollMode);
-        this.scrollOffsets.set(stateKey, currentScrollPx);
+        for (let c = 0; c < columns.length; c++) {
+            this._layoutColumn(columns[c], safeArea.x + lefts[c] - scrollPx, safeArea, gaps.innerVert, output);
+        }
+        this._publishOrder(surfaceId, grid, windows);
+    }
 
-        const outGeo = output ? output.geometry : null;
-        let currentX = safeArea.x - currentScrollPx;
-        for (let c = 0; c < grid.columns.length; c++) {
-            const col = grid.columns[c];
-            const w = colWidths[c];
-            const colWindows = [];
-            for (let k = 0; k < col.windowIds.length; k++) {
-                const winObj = winById.get(col.windowIds[k]);
-                if (winObj) colWindows.push(winObj);
-            }
+    _layoutColumn(col, x, safeArea, gap, output) {
+        const windows = col.visible;
+        const count = windows.length;
+        const weights = windows.map((w) => (col.weights ? col.weights.get(w) : 1));
+        const minHeights = windows.map((w) => GeometryUtils.getMinHeight(w, safeArea.height));
+        const dist = GeometryUtils.distributeSizes(safeArea.height, count, gap, weights, minHeights);
+        const fit = this._fitColumn(x, col.width, NiriViewport.getMinColumnWidth(col, safeArea.width), safeArea, output);
 
-            const colLen = colWindows.length;
-            if (colLen === 0) {
-                currentX += w + gaps.innerHoriz;
-                continue;
-            }
+        let y = safeArea.y;
+        for (let r = 0; r < count; r++) {
+            const window = windows[r];
+            const height = dist.sizes[r];
+            const spot = fit.parked ? this._findParkingSpot(fit.width, height, output) : null;
+            const box = {
+                x: spot ? spot.x : fit.x,
+                y: spot ? spot.y : y,
+                width: fit.width,
+                height: height,
+                allowOffscreen: true
+            };
+            window._hilbertNiriBox = box;
+            GeometryUtils.assignWindowRect(window, box, output);
 
-            const weights = new Array(colLen);
-            const minHeights = new Array(colLen);
-            for (let r = 0; r < colLen; r++) {
-                const win = colWindows[r];
-                const winId = grid.getWindowId(win);
-                weights[r] = (col.heightRatios && typeof col.heightRatios[winId] === "number" && col.heightRatios[winId] > 0)
-                    ? col.heightRatios[winId]
-                    : (1.0 / colLen);
-                minHeights[r] = NiriGrid.getWindowMinHeight(win, safeArea.height);
-            }
+            // Directional focus needs the place in the strip, not where the window is hidden
+            const cell = window._hilbertCellRect;
+            cell.x = Math.round(x);
+            cell.y = Math.round(y);
+            cell.width = col.width;
 
-            const dist = GeometryUtils.distributeSizes(safeArea.height, colLen, gaps.innerVert, weights, minHeights);
-            const heights = dist.sizes;
-            const effVertGap = dist.gap;
-            const usableH = Math.max(colLen, safeArea.height - (colLen - 1) * effVertGap);
-
-            let currentY = safeArea.y;
-            for (let r = 0; r < colLen; r++) {
-                const win = colWindows[r];
-                const actualH = heights[r];
-                win._hilbertNiriColUsableH = usableH;
-
-                let box = win._hilbertNiriBox;
-                if (box) {
-                    box.x = currentX; box.y = currentY; box.width = w; box.height = actualH; box.allowOffscreenX = true;
-                } else {
-                    box = { x: currentX, y: currentY, width: w, height: actualH, allowOffscreenX: true };
-                    win._hilbertNiriBox = box;
-                }
-                GeometryUtils.assignWindowRect(win, box);
-
-                // Detect synchronous KWin keepInArea(100px) pull-back on offscreen columns so EngineDispatcher corrects it immediately
-                if (outGeo && this.engine) {
-                    const tr = win._hilbertLastTargetRect;
-                    const fg = win.frameGeometry;
-                    if (tr && fg && (tr.x < outGeo.x || tr.x + tr.width > outGeo.x + outGeo.width)) {
-                        if (Math.abs(fg.x - tr.x) > 4 && Math.abs(fg.width - tr.width) <= 12) {
-                            if (!this.engine._pendingNiriDriftWindows) this.engine._pendingNiriDriftWindows = [];
-                            this.engine._pendingNiriDriftWindows.push(win);
-                        }
-                    }
-                }
-
-                currentY += actualH + effVertGap;
-            }
-            currentX += w + gaps.innerHoriz;
+            this._queueDriftFix(window, output);
+            y += height + dist.gap;
         }
     }
 
-    handleWindowInteractiveEvent(window, output, windows, isDrop = false) {
-        if (!window || !windows) return;
-        const currentDesktop = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-        const stateKey = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
-        const grid = this._getGrid(stateKey);
+    /** KWin may pull an off-screen window back into view at once; the dispatcher then moves it out again. */
+    _queueDriftFix(window, output) {
+        const target = window._hilbertLastTargetRect;
+        const fg = window.frameGeometry;
+        if (Math.abs(fg.width - target.width) > 12 || GeometryUtils.isNear(fg, target, 4, Infinity)) return;
+        if (GeometryUtils.containsRect(output.geometry, target)) return;
+        this.engine._pendingNiriDriftWindows.push(window);
+    }
 
-        const area = WorkspaceUtils.getUsableArea(output, window);
-        const gaps = this._getGaps();
-        const safeArea = GeometryUtils.computeSafeArea(area, gaps);
+    // --- Window order ---
 
-        let dragAction = 0;
-        const cm = this.configManager || (this.engine && this.engine.configManager);
-        if (cm && typeof cm.getGeneralSettings === "function") {
-            const gen = cm.getGeneralSettings();
-            if (typeof gen.dragAction === "number") dragAction = gen.dragAction;
+    _publishOrder(surfaceId, grid, currentOrder) {
+        const order = grid.getVisibleOrder();
+        for (let i = 0; i < order.length; i++) {
+            if (order[i] !== currentOrder[i]) {
+                this.engine.setWindowOrder(surfaceId, order);
+                return;
+            }
         }
-        return grid.handleInteractiveEvent(window, windows, isDrop, safeArea, dragAction, null, gaps.innerVert);
+    }
+
+    adoptOrder(surfaceId, windows) {
+        const grid = this.gridStates.get(surfaceId);
+        if (grid) grid.adoptOrder(windows);
+    }
+
+    forgetWindow(window) {
+        this.gridStates.forEach((grid) => grid.remove(window));
     }
 
     swapWindows(winA, winB, output) {
-        const currentDesktop = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-        const stateKey = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
-        const grid = this._getGrid(stateKey);
+        const grid = this.gridStates.get(WorkspaceUtils.getCurrentSurfaceId(output));
+        return !!grid && grid.swapWindows(winA, winB);
+    }
 
-        const success = grid.swapWindows(winA, winB);
-        if (success && typeof print !== "undefined") print(`[Hilbert Niri] Natively swapped windows in 2D Grid!`);
-        return success;
+    dropWindow(window, output, windows) {
+        const grid = this.gridStates.get(WorkspaceUtils.getCurrentSurfaceId(output));
+        if (!grid) return;
+        const geom = window.frameGeometry;
+        const centerX = geom.x + geom.width / 2;
+        const centerY = geom.y + geom.height / 2;
+        const target = windows.find((w) => {
+            const box = w._hilbertNiriBox;
+            return w !== window && box && centerX >= box.x && centerX <= box.x + box.width &&
+                centerY >= box.y && centerY <= box.y + box.height;
+        });
+        if (target) grid.swapWindows(window, target);
+    }
+
+    // --- Resizing ---
+
+    resizeByEdges(window, output, windows, edges) {
+        const grid = this.gridStates.get(WorkspaceUtils.getCurrentSurfaceId(output));
+        if (!grid) return;
+        const safeArea = this.getSafeArea(output, window);
+        const growth = edges.right - edges.left;
+        if (growth !== 0) grid.resizeWidth(window, growth, safeArea.width);
+        if (edges.top !== 0 || edges.bottom !== 0) grid.resizeHeight(window, edges.top, edges.bottom, safeArea.height);
     }
 
     resizeWindow(window, dir, step, output) {
-        if (!window || !output) return false;
-        const currentDesktop = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-        const stateKey = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
-        const grid = this._getGrid(stateKey);
-
-        const area = WorkspaceUtils.getUsableArea(output, window);
-        const gaps = this._getGaps();
-        const safeArea = GeometryUtils.computeSafeArea(area, gaps);
-
-        const gen = (this.engine && this.engine.configManager && typeof this.engine.configManager.getGeneralSettings === "function")
-            ? this.engine.configManager.getGeneralSettings() : {};
-        const widthOneRatio = (typeof gen.niriWidthOne === "number" ? Math.max(10, Math.min(100, gen.niriWidthOne)) : 100) / 100;
-
-        return grid.resizeWindow(window, dir, step, widthOneRatio, safeArea);
+        const grid = this.gridStates.get(WorkspaceUtils.getCurrentSurfaceId(output));
+        if (!grid) return false;
+        const safeArea = this.getSafeArea(output, window);
+        const growth = (dir === "right" || dir === "down") ? step : -step;
+        if (dir === "left" || dir === "right") return grid.resizeWidth(window, growth, safeArea.width);
+        return grid.resizeHeight(window, 0, growth, safeArea.height);
     }
 
-    scrollViewport(dir, output, windows) {
-        if (!output || !windows || windows.length === 0) return false;
-        const area = WorkspaceUtils.getUsableArea(output, windows[0]);
-        const gaps = this._getGaps();
-        const safeArea = GeometryUtils.computeSafeArea(area, gaps);
+    // --- Scrolling, consume and expel ---
 
-        const currentDesktop = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-        const stateKey = WorkspaceUtils.computeSurfaceId(output, currentDesktop);
-        const grid = this._getGrid(stateKey);
-        grid.syncWindows(windows);
+    scrollViewport(dir, output) {
+        const surfaceId = WorkspaceUtils.getCurrentSurfaceId(output);
+        const grid = this.gridStates.get(surfaceId);
+        const columns = grid ? grid.getVisibleColumns() : [];
+        const count = columns.length;
+        if (count < 2) return false;
 
-        const count = grid.columns.length;
-        if (count <= 1) return false;
+        const gaps = this.getGaps();
+        const safeArea = this.getSafeArea(output, columns[0].visible[0]);
+        const gen = this.getSettings();
+        const scrollMode = gen.niriScrollingMode;
+        const step = dir === "right" ? 1 : -1;
 
-        const gen = (this.engine && this.engine.configManager && typeof this.engine.configManager.getGeneralSettings === "function")
-            ? this.engine.configManager.getGeneralSettings() : {};
-        const scrollMode = gen.niriScrollingMode || 0;
-        const edgeClamping = gen.niriEdgeClamping === true;
-        const ws = this._getWidthSettings(gen);
-
-        const winById = new Map();
-        for (let i = 0; i < windows.length; i++) {
-            winById.set(grid.getWindowId(windows[i]), windows[i]);
-        }
-
-        const registry = this.engine ? this.engine.registry : null;
-        const colWidths = NiriViewport.calculateColumnWidths(
-            grid, windows, safeArea, ws.widthOne, ws.widthTwo, ws.widthThree,
-            gaps.innerHoriz, ws.sizingMode, winById, registry
-        );
-        let totalContentWidth = (count - 1) * gaps.innerHoriz;
-        for (let i = 0; i < colWidths.length; i++) totalContentWidth += colWidths[i];
-
-        // Preserve exact currentScrollPx (including negative centered offsets in Strict Center mode!)
-        const currentScrollPx = this.scrollOffsets.has(stateKey) ? this.scrollOffsets.get(stateKey) : 0;
-
-        const colLefts = new Array(count);
-        const colRights = new Array(count);
-        let acc = 0;
+        const lefts = new Array(count);
+        const rights = new Array(count);
+        let contentWidth = 0;
         for (let c = 0; c < count; c++) {
-            colLefts[c] = acc;
-            colRights[c] = acc + colWidths[c];
-            acc += colWidths[c] + gaps.innerHoriz;
+            lefts[c] = contentWidth + (c > 0 ? gaps.innerHoriz : 0);
+            rights[c] = lefts[c] + columns[c].width;
+            contentWidth = rights[c];
         }
 
-        let activeColIdx = -1;
-        if (typeof workspace !== "undefined" && workspace.activeWindow) {
-            const actId = grid.getWindowId(workspace.activeWindow);
-            for (let c = 0; c < count; c++) {
-                if (grid.columns[c].windowIds.indexOf(actId) !== -1) {
-                    activeColIdx = c;
-                    break;
-                }
-            }
-        }
-
-        let targetCol = -1;
-        let newScrollPx = currentScrollPx;
+        const activeIdx = this._findActiveColumn(columns);
+        const currentScrollPx = this.scrollOffsets.get(surfaceId) || 0;
+        let target = -1;
+        let scrollPx = currentScrollPx;
 
         if (scrollMode === 0) {
-            // Strict Center: step cleanly 1 column at a time without skipping columns or fighting negative offsets
-            if (dir === "right") {
-                if (activeColIdx === -1) targetCol = Math.min(count - 1, 1);
-                else if (activeColIdx < count - 1) targetCol = activeColIdx + 1;
-                else return false;
-            } else if (dir === "left") {
-                if (activeColIdx === -1) targetCol = 0;
-                else if (activeColIdx > 0) targetCol = activeColIdx - 1;
-                else return false;
-            } else {
-                return false;
-            }
-            const minX = Math.max(0, Math.floor((safeArea.width - colWidths[targetCol]) / 2));
-            newScrollPx = colLefts[targetCol] - minX;
-            newScrollPx = NiriViewport.applyGracefulClamping(newScrollPx, totalContentWidth, safeArea.width, edgeClamping, scrollMode);
+            // Strict Center: one column at a time, without fighting the negative offsets of centred content
+            target = activeIdx === -1 ? Math.max(0, step) : activeIdx + step;
+            if (target < 0 || target >= count) return false;
+            scrollPx = lefts[target] - Math.max(0, Math.floor((safeArea.width - columns[target].width) / 2));
+            scrollPx = NiriViewport.applyGracefulClamping(scrollPx, contentWidth, safeArea.width, gen.niriEdgeClamping, scrollMode);
         } else {
-            if (totalContentWidth <= safeArea.width) return false;
-            const maxScroll = totalContentWidth - safeArea.width;
+            if (contentWidth <= safeArea.width) return false;
             const peekMargin = NiriViewport.getPeekWidth(safeArea.width) + gaps.innerHoriz;
-
-            if (dir === "right") {
-                for (let c = 0; c < count; c++) {
-                    if (colRights[c] - currentScrollPx > safeArea.width + 2) {
-                        targetCol = c;
-                        break;
-                    }
-                }
-                if (targetCol === -1) {
-                    if (activeColIdx !== -1 && activeColIdx < count - 1) targetCol = activeColIdx + 1;
-                    else return false;
-                }
-                const rightMargin = (targetCol < count - 1) ? peekMargin : 0;
-                newScrollPx = colRights[targetCol] - (safeArea.width - rightMargin);
-            } else if (dir === "left") {
-                for (let c = count - 1; c >= 0; c--) {
-                    if (colLefts[c] - currentScrollPx < -2) {
-                        targetCol = c;
-                        break;
-                    }
-                }
-                if (targetCol === -1) {
-                    if (activeColIdx !== -1 && activeColIdx > 0) targetCol = activeColIdx - 1;
-                    else return false;
-                }
-                const leftMargin = (targetCol > 0) ? peekMargin : 0;
-                newScrollPx = colLefts[targetCol] - leftMargin;
-            } else {
-                return false;
+            for (let c = step > 0 ? 0 : count - 1; c >= 0 && c < count; c += step) {
+                const cutOff = step > 0 ? rights[c] - currentScrollPx > safeArea.width + 2 : lefts[c] - currentScrollPx < -2;
+                if (cutOff) { target = c; break; }
             }
-            newScrollPx = Math.max(0, Math.min(maxScroll, Math.round(newScrollPx)));
+            if (target === -1) {
+                target = activeIdx + step;
+                if (activeIdx === -1 || target < 0 || target >= count) return false;
+            }
+            if (step > 0) scrollPx = rights[target] - (safeArea.width - (target < count - 1 ? peekMargin : 0));
+            else scrollPx = lefts[target] - (target > 0 ? peekMargin : 0);
+            scrollPx = Math.max(0, Math.min(contentWidth - safeArea.width, Math.round(scrollPx)));
         }
 
-        this.scrollOffsets.set(stateKey, newScrollPx);
-        this._manualScrollTargets.set(stateKey, { col: targetCol, scrollPx: newScrollPx });
+        this.scrollOffsets.set(surfaceId, scrollPx);
+        this._manualScrollTargets.set(surfaceId, { col: target, scrollPx: scrollPx });
 
-        // Focus target column without triggering a redundant double-retile from windowActivated
-        const colWinIds = grid.columns[targetCol].windowIds;
-        if (colWinIds && colWinIds.length > 0 && typeof workspace !== "undefined") {
-            const targetWin = winById.get(colWinIds[0]);
-            if (targetWin && workspace.activeWindow !== targetWin) {
-                if (this.engine) this.engine._suppressActivateRetile = true;
-                try {
-                    workspace.activeWindow = targetWin;
-                } finally {
-                    if (this.engine) this.engine._suppressActivateRetile = false;
-                }
+        // Focus the target column without a second retile from windowActivated
+        const window = columns[target].visible[0];
+        if (workspace.activeWindow !== window) {
+            this.engine._suppressActivateRetile = true;
+            try {
+                workspace.activeWindow = window;
+            } finally {
+                this.engine._suppressActivateRetile = false;
             }
         }
         return true;
     }
 
     handleCustomAction(action, window, output) {
-        if (!output || !this.engine) return false;
-        const desktop = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-        const surfaceId = WorkspaceUtils.computeSurfaceId(output, desktop);
-        let windows = this.engine.windowOrderMap ? this.engine.windowOrderMap.get(surfaceId) : null;
-        if (!windows || windows.length === 0) {
-            windows = WindowFilter.getValidWindowsForSurface(output, desktop, this.engine) || [];
-        }
-
+        if (!output) return false;
         if (action === "scroll_left" || action === "scroll_right") {
-            return this.scrollViewport(action === "scroll_right" ? "right" : "left", output, windows);
+            return this.scrollViewport(action === "scroll_right" ? "right" : "left", output);
         }
-
-        if (!window || windows.length === 0) return false;
-        const area = WorkspaceUtils.getUsableArea(output, window);
-        const gaps = this._getGaps();
-        const safeArea = GeometryUtils.computeSafeArea(area, gaps);
-
-        const grid = this._getGrid(surfaceId);
-        grid.syncWindows(windows);
-        const winById = new Map();
-        for (let i = 0; i < windows.length; i++) {
-            winById.set(grid.getWindowId(windows[i]), windows[i]);
-        }
-        // Execute synchronously (eliminates stuck _hilbertPendingNiriAction flags when focus changes)
-        return grid.applyAction(action, window, safeArea, gaps.innerVert, winById);
+        const grid = this.gridStates.get(WorkspaceUtils.getCurrentSurfaceId(output));
+        if (!grid || !window) return false;
+        return grid.applyAction(action, window, this.getSafeArea(output, window).height, this.getGaps().innerVert);
     }
 }

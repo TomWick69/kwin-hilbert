@@ -10,6 +10,21 @@
  * tiling vs. floating vs. ignoring.
  */
 
+/** Rules for system components that apply after the user's own rules and lists. */
+const BUILTIN_RULES = [
+    { match: { resourceClass: "krunner" }, action: "ignore" },
+    { match: { resourceClass: "yakuake" }, action: "ignore" },
+    { match: { resourceClass: "org.kde.spectacle" }, action: "float" },
+    { match: { dialog: true }, action: "float" }
+];
+
+const RULE_ACTIONS = ["tile", "float", "ignore"];
+const RULE_CONDITIONS = ["resourceClass", "caption", "dialog"];
+
+// Titles come from web pages and documents, and KWin waits while a pattern is matched. Qt stops patterns
+// that would take forever, and this limit keeps the merely slow ones fast.
+const MAX_MATCH_LENGTH = 256;
+
 export class WindowRuleEngine {
     /**
      * @param {ConfigManager} configManager
@@ -17,243 +32,147 @@ export class WindowRuleEngine {
     constructor(configManager) {
         this.configManager = configManager;
         this._compiledVersion = -1;
-        this._compiledKey = "";
         this._classMatcher = null;
         this._titleMatcher = null;
-        this._compiledRules = [];
-
-        if (configManager && typeof configManager.onConfigChanged === "function") {
-            configManager.onConfigChanged(() => this.invalidateCache());
-        }
-        this._ensureCompiled();
+        this._userRules = [];
+        this._builtinRules = this._compileRules(BUILTIN_RULES);
     }
 
-    invalidateCache() {
-        this._compiledVersion = -1;
-        this._compiledKey = "";
-    }
-
-    _compileList(configString, useRegex, exactByDefault) {
-        const matcher = {
-            empty: true,
-            exactSet: null,
-            combinedRegex: null,
-            extraRegexes: null,
-            substrings: null
-        };
-        if (!configString) return matcher;
-
-        const rawItems = String(configString).split(",");
-        const exacts = [];
-        const regexSources = [];
-        const extraRegexes = [];
-        const substrings = [];
-        // Unambiguous regex syntax (avoids misinterpreting literal titles like "App (Beta)", "v1.0", "C++", or "Save?" as RegExp)
-        const regexIntentRe = /(?:^\^|\$$|\.\*|\.\+|\.\?|\\[dDwWsSbB.^$*+?()[\]{}|\\]|\[[^\]]+\]|\{[\d,]+\}|\|)/;
-        const backRefRe = /\\[1-9]/;
-
-        for (let i = 0; i < rawItems.length; i++) {
-            const item = rawItems[i].trim();
-            if (!item) continue;
-
-            // Explicit /pattern/ wrapper forces regex when regex mode is enabled
-            let regexPattern = null;
-            if (useRegex) {
-                if (item.length > 2 && item.charAt(0) === "/" && item.charAt(item.length - 1) === "/") {
-                    regexPattern = item.slice(1, -1);
-                } else if (regexIntentRe.test(item)) {
-                    regexPattern = item;
-                }
-            }
-
-            if (regexPattern !== null) {
+    /**
+     * Compiles a comma-separated exclusion list. In regex mode, an item counts as a pattern if it is written
+     * as /pattern/ or uses unambiguous regex syntax, so titles like "App (Beta)", "v1.0" or "C++" stay plain text.
+     * @param {boolean} exact Plain text must match the whole value, rather than any part of it
+     */
+    _compileList(list, useRegex, exact) {
+        const matcher = { exact: exact, texts: [], patterns: [] };
+        const regexSyntax = /(?:^\^|\$$|\.\*|\.\+|\.\?|\\[dDwWsSbB.^$*+?()[\]{}|\\]|\[[^\]]+\]|\{[\d,]+\}|\|)/;
+        const items = list.split(",").map((item) => item.trim()).filter((item) => item !== "");
+        for (let i = 0; i < items.length; i++) {
+            const wrapped = /^\/(.+)\/$/.exec(items[i]);
+            if (useRegex && (wrapped || regexSyntax.test(items[i]))) {
                 try {
-                    const compiled = new RegExp(regexPattern, "i");
-                    if (backRefRe.test(regexPattern)) {
-                        extraRegexes.push(compiled);
-                    } else {
-                        regexSources.push("(?:(?:" + regexPattern + "))");
-                    }
+                    matcher.patterns.push(new RegExp(wrapped ? wrapped[1] : items[i], "i"));
                     continue;
                 } catch (e) {
-                    // Fall through to literal matching on invalid regex
+                    print(`[Hilbert RuleEngine] Exclusion "${items[i]}" is not a valid pattern, using it as plain text: ${e.message}`);
                 }
             }
-
-            if (exactByDefault) {
-                exacts.push(item.toLowerCase());
-            } else {
-                substrings.push(item.toLowerCase());
-            }
+            matcher.texts.push(items[i].toLowerCase());
         }
-
-        if (exacts.length > 0) matcher.exactSet = new Set(exacts);
-        if (regexSources.length > 0) {
-            try {
-                matcher.combinedRegex = new RegExp(regexSources.join("|"), "i");
-            } catch (e) {
-                for (let i = 0; i < regexSources.length; i++) {
-                    try { extraRegexes.push(new RegExp(regexSources[i], "i")); } catch (err) {}
-                }
-            }
-        }
-        if (extraRegexes.length > 0) matcher.extraRegexes = extraRegexes;
-        if (substrings.length > 0) matcher.substrings = substrings;
-        matcher.empty = !matcher.exactSet && !matcher.combinedRegex && !matcher.extraRegexes && !matcher.substrings;
         return matcher;
     }
 
-    _testCompiledMatcher(value, matcher) {
-        if (!value || !matcher || matcher.empty) return false;
-        const strVal = String(value).trim();
-        if (!strVal) return false;
+    _matchesList(value, matcher) {
+        const text = value.trim().toLowerCase();
+        if (!text) return false;
+        return matcher.texts.some((item) => (matcher.exact ? text === item : text.indexOf(item) !== -1)) ||
+            matcher.patterns.some((pattern) => pattern.test(value));
+    }
 
-        if (matcher.combinedRegex && matcher.combinedRegex.test(strVal)) {
-            return true;
-        }
-        if (matcher.extraRegexes) {
-            for (let i = 0; i < matcher.extraRegexes.length; i++) {
-                if (matcher.extraRegexes[i].test(strVal)) return true;
+    /** Compiles rules, leaving out the ones with a mistake, which would otherwise match too many windows. */
+    _compileRules(rules) {
+        const compiled = [];
+        for (let i = 0; i < rules.length; i++) {
+            try {
+                compiled.push(this._compileRule(rules[i]));
+            } catch (e) {
+                print(`[Hilbert RuleEngine] Skipping rule ${i + 1} in rules.json (${JSON.stringify(rules[i])}): ${e.message}`);
             }
         }
-        if (matcher.exactSet || matcher.substrings) {
-            const lower = strVal.toLowerCase();
-            if (matcher.exactSet && matcher.exactSet.has(lower)) return true;
-            if (matcher.substrings) {
-                for (let i = 0; i < matcher.substrings.length; i++) {
-                    const sub = matcher.substrings[i];
-                    if (lower === sub || lower.indexOf(sub) !== -1) return true;
-                }
-            }
+        return compiled;
+    }
+
+    _compileRule(rule) {
+        const match = rule ? rule.match : null;
+        if (!match || typeof match !== "object") throw new Error('it has no "match"');
+        const action = rule.action || "tile";
+        if (RULE_ACTIONS.indexOf(action) === -1) throw new Error(`unknown action, use ${RULE_ACTIONS.join(", ")}`);
+        const unknown = Object.keys(match).filter((key) => RULE_CONDITIONS.indexOf(key) === -1);
+        if (unknown.length > 0) throw new Error(`unknown condition "${unknown[0]}", use ${RULE_CONDITIONS.join(", ")}`);
+        if ("dialog" in match && typeof match.dialog !== "boolean") throw new Error('"dialog" must be true or false');
+        return {
+            classRegex: "resourceClass" in match ? this._compilePattern(match.resourceClass) : null,
+            captionRegex: "caption" in match ? this._compilePattern(match.caption) : null,
+            dialog: "dialog" in match ? match.dialog : null,
+            action: action
+        };
+    }
+
+    _compilePattern(pattern) {
+        if (typeof pattern !== "string" || !pattern) throw new Error("a pattern must be a text that is not empty");
+        return new RegExp(pattern, "i"); // Throws if it is invalid
+    }
+
+    /** Action of the first rule that matches, or null. */
+    _findAction(rules, classes, caption, isDialog) {
+        for (let i = 0; i < rules.length; i++) {
+            const rule = rules[i];
+            if (rule.classRegex && !classes.some((name) => rule.classRegex.test(name))) continue;
+            if (rule.captionRegex && !rule.captionRegex.test(caption)) continue;
+            if (rule.dialog !== null && rule.dialog !== isDialog) continue;
+            return rule.action;
         }
-        return false;
+        return null;
     }
 
     _ensureCompiled() {
         const cm = this.configManager;
-        const rulesConfig = (cm && typeof cm.getRulesConfig === "function") ? cm.getRulesConfig() : null;
-        const ver = (cm && typeof cm.configVersion === "number") ? cm.configVersion : 0;
-        const key = rulesConfig
-            ? `${ver}|${rulesConfig.useRegexOverrides ? 1 : 0}|${rulesConfig.ignoreClasses || ""}|${rulesConfig.ignoreTitles || ""}`
-            : `${ver}|none`;
+        if (this._compiledVersion === cm.configVersion) return;
+        this._compiledVersion = cm.configVersion;
 
-        if (this._compiledVersion === ver && this._compiledKey === key) {
-            return;
-        }
+        const lists = cm.getRulesConfig();
+        this._classMatcher = this._compileList(lists.ignoreClasses, lists.useRegexOverrides, false);
+        this._titleMatcher = this._compileList(lists.ignoreTitles, lists.useRegexOverrides, true);
+        this._userRules = this._compileRules(cm.getRules());
+    }
 
-        this._compiledVersion = ver;
-        this._compiledKey = key;
-
-        if (rulesConfig) {
-            const useRegex = !!rulesConfig.useRegexOverrides;
-            this._classMatcher = this._compileList(rulesConfig.ignoreClasses, useRegex, false);
-            this._titleMatcher = this._compileList(rulesConfig.ignoreTitles, useRegex, true);
-        } else {
-            this._classMatcher = null;
-            this._titleMatcher = null;
-        }
-
-        const rules = (cm && typeof cm.getRules === "function") ? cm.getRules() : [];
-        const compiled = [];
-        for (let i = 0; i < rules.length; i++) {
-            const r = rules[i];
-            if (!r || !r.match) continue;
-            let rcRe = null;
-            let capRe = null;
-            if (r.match.resourceClass) {
-                try { rcRe = new RegExp(r.match.resourceClass, "i"); } catch (e) {}
-            }
-            if (r.match.caption) {
-                try { capRe = new RegExp(r.match.caption, "i"); } catch (e) {}
-            }
-            compiled.push({
-                rcRe: rcRe,
-                capRe: capRe,
-                hasDialog: typeof r.match.dialog === "boolean",
-                dialog: r.match.dialog,
-                action: r.action || "tile"
-            });
-        }
-        this._compiledRules = compiled;
+    /** True if the app does not allow its window to be resized, so that it can never fill a tile. */
+    static _isFixedSize(window) {
+        const min = window.minSize;
+        const max = window.maxSize;
+        return !!min && !!max && max.width > 0 && max.height > 0 && max.width <= min.width && max.height <= min.height;
     }
 
     /**
-     * Evaluates a KWin window and returns the action to take.
+     * Decides what to do with a window. Being fullscreen, maximized or pinned does not matter here,
+     * because that only takes a window out of the grid for a while (see WindowFilter).
+     *
+     * The first of these that applies wins: system components, the user's rules, the exclusion lists,
+     * the built-in rules, then dialogs and fixed-size windows float, and everything else is tiled.
      * @param {KWin.Window} window
      * @returns {"tile" | "float" | "ignore"}
      */
     evaluateWindow(window) {
-        if (!window) return "ignore";
-
-        if (!window.normalWindow || window.specialWindow || window.splash || window.lockScreen || window.onScreenDisplay || window.popupWindow || window.dock || window.fullScreen) {
-            return "ignore";
-        }
-        if (typeof window.managed !== "undefined" && !window.managed) {
-            return "ignore";
-        }
-        if (typeof window.layer === "number" && window.layer !== 2) {
-            return "ignore";
-        }
-        const rc = window.resourceClass || "";
-        if (typeof window.pid === "number" && window.pid <= 0 && !rc) {
+        if (!window || !window.normalWindow || window.specialWindow || window.splash || window.lockScreen ||
+            window.onScreenDisplay || window.popupWindow || window.dock || window.managed === false) {
             return "ignore";
         }
 
-        const rn = window.resourceName || "";
-        const dfn = window.desktopFileName || "";
-        const aid = window.appId || "";
-        const role = window.windowRole ? String(window.windowRole) : (window.windowType ? String(window.windowType) : "");
-
-        // Built-in Plasma/Wayland system component safety ignores (anchored so normal apps like "my-greeter-tool" are never caught)
-        const safetyRe = WindowRuleEngine.SAFETY_REGEX;
-        if ((rc && safetyRe.test(rc)) ||
-            (rn && rn !== rc && safetyRe.test(rn)) ||
-            (dfn && dfn !== rc && dfn !== rn && safetyRe.test(dfn)) ||
-            (aid && aid !== rc && aid !== rn && aid !== dfn && safetyRe.test(aid)) ||
-            (role && safetyRe.test(role))) {
-            return "ignore";
+        const classes = [];
+        const names = [window.resourceClass, window.resourceName, window.desktopFileName, window.windowRole];
+        for (let i = 0; i < names.length; i++) {
+            const name = names[i] ? String(names[i]).slice(0, MAX_MATCH_LENGTH) : "";
+            if (name && classes.indexOf(name) === -1) classes.push(name);
         }
+        if (typeof window.pid === "number" && window.pid <= 0 && !window.resourceClass) return "ignore";
+        // Anchored, so normal apps like "my-greeter-tool" are never caught
+        if (classes.some((name) => WindowRuleEngine.SAFETY_REGEX.test(name))) return "ignore";
 
         this._ensureCompiled();
+        const caption = String(window.caption || "").slice(0, MAX_MATCH_LENGTH);
+        const isDialog = !!window.dialog;
 
-        // Test each identity field individually so anchored regexes (e.g. ^firefox$) work and cross-field false matches are impossible
-        if (this._classMatcher && !this._classMatcher.empty) {
-            const m = this._classMatcher;
-            if ((rc && this._testCompiledMatcher(rc, m)) ||
-                (rn && rn !== rc && this._testCompiledMatcher(rn, m)) ||
-                (dfn && dfn !== rc && dfn !== rn && this._testCompiledMatcher(dfn, m)) ||
-                (aid && aid !== rc && aid !== rn && aid !== dfn && this._testCompiledMatcher(aid, m)) ||
-                (role && role !== rc && role !== rn && this._testCompiledMatcher(role, m))) {
-                return "ignore";
-            }
-        }
+        const userAction = this._findAction(this._userRules, classes, caption, isDialog);
+        if (userAction) return userAction;
 
-        const caption = window.caption || "";
-        if (caption && this._titleMatcher && !this._titleMatcher.empty) {
-            if (this._testCompiledMatcher(caption, this._titleMatcher)) {
-                return "ignore";
-            }
-        }
+        // Each name is tested on its own, so anchored patterns like ^firefox$ work
+        if (classes.some((name) => this._matchesList(name, this._classMatcher))) return "ignore";
+        if (this._matchesList(caption, this._titleMatcher)) return "ignore";
 
-        const compiledRules = this._compiledRules;
-        for (let i = 0; i < compiledRules.length; i++) {
-            const rule = compiledRules[i];
-            if (rule.rcRe && !(rule.rcRe.test(rc) || (rn && rn !== rc && rule.rcRe.test(rn)) || (aid && aid !== rc && rule.rcRe.test(aid)))) continue;
-            if (rule.capRe && !rule.capRe.test(caption)) continue;
-            if (rule.hasDialog && window.dialog !== rule.dialog) continue;
-            return rule.action;
-        }
-
-        if (window.modal || window.dialog || window.transient || window.transientFor) {
-            return "float";
-        }
-
+        const builtinAction = this._findAction(this._builtinRules, classes, caption, isDialog);
+        if (builtinAction) return builtinAction;
+        if (window.modal || window.transient || window.transientFor || WindowRuleEngine._isFixedSize(window)) return "float";
         return "tile";
-    }
-
-    matchesConfigList(value, configString, useRegex, exactByDefault = false) {
-        if (!value || !configString) return false;
-        return this._testCompiledMatcher(value, this._compileList(configString, useRegex, exactByDefault));
     }
 }
 

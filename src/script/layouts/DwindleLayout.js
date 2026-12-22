@@ -7,9 +7,11 @@
  * Hilbert: Dwindle Layout Engine (Hyprland-style Persistent Binary Tree)
  * ============================================================================
  * Implements a persistent binary tree per virtual desktop and physical monitor.
+ * - Windows that are only away (minimized, fullscreen, ...) keep their leaf, which
+ *   takes no space until they return
  * - O(N) bottom-up subtree min-size propagation with zero per-node allocations
  * - Overflow-aware leaf splitting so deep spirals (11-50+ windows) never collapse
- * - Gap-aware mouse border resizing and synchronized drag-drop reordering
+ * - Mouse resizing moves exactly the border that was dragged
  * - Honors windowSpawnPlacement (Start / End / Left of Active / Right of Active)
  */
 
@@ -22,9 +24,11 @@ class DwindleNode {
         this.isLeaf = (window !== null);
         this.window = window;
         this.parent = null;
-        this.children = [null, null];
-        this.splitTop = false; // false = horizontal split (left/right), true = vertical split (top/bottom)
+        this.children = [null, null]; // A split always has both children
+        this.splitTop = false; // false = left/right, true = top/bottom
+        this.stacked = false; // Direction used by the last pass; differs from splitTop only when min sizes force it
         this.splitRatio = 1.0; // 1.0 = 50/50 split ratio
+        this.visible = true; // false while every window below this node is away
         this.box = { x: 0, y: 0, width: 0, height: 0 };
         // Cached bottom-up min-sizes (mutated in-place to avoid heap allocations per recalc)
         this._minW = 40;
@@ -32,610 +36,451 @@ class DwindleNode {
         this._realMinW = 0;
         this._realMinH = 0;
     }
+
+    setBox(x, y, width, height) {
+        const box = this.box;
+        box.x = x;
+        box.y = y;
+        box.width = width;
+        box.height = height;
+    }
 }
 
 export class DwindleLayout extends LayoutEngine {
     constructor() {
         super("dwindle", "Dwindle (Hyprland)");
-        this.trees = new Map();
+        this.trees = new Map(); // surfaceId -> root DwindleNode
     }
 
-    _getKey(output) {
-        try {
-            if (typeof WorkspaceUtils !== "undefined" && typeof WorkspaceUtils.computeSurfaceId === "function") {
-                const cd = typeof workspace !== "undefined" ? workspace.currentDesktop : null;
-                return WorkspaceUtils.computeSurfaceId(output, cd);
-            }
-        } catch (e) {}
-        const outName = output ? output.name : "default";
-        let desktopId = "default";
-        try {
-            if (typeof workspace !== "undefined" && workspace.currentDesktop) {
-                const cd = workspace.currentDesktop;
-                desktopId = cd.id || cd.name || cd;
-            }
-        } catch (e) {}
-        return outName + "_" + desktopId;
+    getSurfaceMaps() {
+        return [this.trees];
     }
 
-    _getGaps() {
-        let gaps = { outerTop: 8, outerBottom: 8, outerLeft: 8, outerRight: 8, innerVert: 8, innerHoriz: 8 };
-        if (this.engine && this.engine.configManager && typeof this.engine.configManager.getGapsForLayout === "function") {
-            gaps = this.engine.configManager.getGapsForLayout(this.id) || gaps;
-        }
-        return {
-            outerTop: Math.max(0, typeof gaps.outerTop === "number" && isFinite(gaps.outerTop) ? gaps.outerTop : 8),
-            outerBottom: Math.max(0, typeof gaps.outerBottom === "number" && isFinite(gaps.outerBottom) ? gaps.outerBottom : 8),
-            outerLeft: Math.max(0, typeof gaps.outerLeft === "number" && isFinite(gaps.outerLeft) ? gaps.outerLeft : 8),
-            outerRight: Math.max(0, typeof gaps.outerRight === "number" && isFinite(gaps.outerRight) ? gaps.outerRight : 8),
-            innerVert: Math.max(0, typeof gaps.innerVert === "number" && isFinite(gaps.innerVert) ? gaps.innerVert : 8),
-            innerHoriz: Math.max(0, typeof gaps.innerHoriz === "number" && isFinite(gaps.innerHoriz) ? gaps.innerHoriz : 8)
-        };
+    _getTree(output) {
+        return this.trees.get(WorkspaceUtils.getCurrentSurfaceId(output)) || null;
     }
 
-    _getLeafRealMinW(window, maxAllowedW) {
-        if (!window) return 0;
-        let minW = 0;
-        const ms = window.minSize;
-        if (ms && typeof ms.width === "number" && ms.width > 0 && ms.width <= maxAllowedW) {
-            minW = Math.ceil(ms.width);
-        }
-        const effW = window._hilbertMinEffectiveWidth;
-        if (typeof effW === "number" && effW > minW && effW <= maxAllowedW) {
-            minW = Math.ceil(effW);
-        }
-        return minW;
-    }
+    // --- Tree access ---
 
-    _getLeafRealMinH(window, maxAllowedH) {
-        if (!window) return 0;
-        let minH = 0;
-        const ms = window.minSize;
-        if (ms && typeof ms.height === "number" && ms.height > 0 && ms.height <= maxAllowedH) {
-            minH = Math.ceil(ms.height);
-        }
-        const effH = window._hilbertMinEffectiveHeight;
-        if (typeof effH === "number" && effH > minH && effH <= maxAllowedH) {
-            minH = Math.ceil(effH);
-        }
-        return minH;
-    }
-
-    /**
-     * Single O(N) bottom-up pass populating _minW, _minH, _realMinW, _realMinH in-place on every node.
-     */
-    _computeSubtreeMinSizes(node, innerHoriz, innerVert, maxAllowedW, maxAllowedH) {
-        if (!node) return;
-        if (node.isLeaf) {
-            const rw = this._getLeafRealMinW(node.window, maxAllowedW);
-            const rh = this._getLeafRealMinH(node.window, maxAllowedH);
-            node._realMinW = rw;
-            node._realMinH = rh;
-            node._minW = Math.max(40, rw);
-            node._minH = Math.max(40, rh);
-            return;
-        }
-        const c0 = node.children[0];
-        const c1 = node.children[1];
-        if (!c0 || !c1) {
-            const only = c0 || c1;
-            if (only) {
-                this._computeSubtreeMinSizes(only, innerHoriz, innerVert, maxAllowedW, maxAllowedH);
-                node._realMinW = only._realMinW;
-                node._realMinH = only._realMinH;
-                node._minW = only._minW;
-                node._minH = only._minH;
-            }
-            return;
-        }
-        this._computeSubtreeMinSizes(c0, innerHoriz, innerVert, maxAllowedW, maxAllowedH);
-        this._computeSubtreeMinSizes(c1, innerHoriz, innerVert, maxAllowedW, maxAllowedH);
-        if (!node.splitTop) {
-            node._minW = c0._minW + c1._minW + innerHoriz;
-            node._minH = Math.max(c0._minH, c1._minH);
-            node._realMinW = (c0._realMinW > 0 || c1._realMinW > 0) ? (c0._realMinW + c1._realMinW + (c0._realMinW > 0 && c1._realMinW > 0 ? innerHoriz : 0)) : 0;
-            node._realMinH = Math.max(c0._realMinH, c1._realMinH);
-        } else {
-            node._minW = Math.max(c0._minW, c1._minW);
-            node._minH = c0._minH + c1._minH + innerVert;
-            node._realMinW = Math.max(c0._realMinW, c1._realMinW);
-            node._realMinH = (c0._realMinH > 0 || c1._realMinH > 0) ? (c0._realMinH + c1._realMinH + (c0._realMinH > 0 && c1._realMinH > 0 ? innerVert : 0)) : 0;
-        }
-    }
-
-    _getAllLeaves(node, list = []) {
+    _getLeaves(node, list = []) {
         if (!node) return list;
-        if (node.isLeaf && node.window) {
+        if (node.isLeaf) {
             list.push(node);
         } else {
-            this._getAllLeaves(node.children[0], list);
-            this._getAllLeaves(node.children[1], list);
+            this._getLeaves(node.children[0], list);
+            this._getLeaves(node.children[1], list);
         }
         return list;
     }
 
-    _findLeafByWindow(node, window) {
-        if (!node || !window) return null;
-        if (node.isLeaf && node.window === window) return node;
-        if (!node.isLeaf) {
-            return this._findLeafByWindow(node.children[0], window) || this._findLeafByWindow(node.children[1], window);
+    _getVisibleLeaves(root) {
+        return this._getLeaves(root).filter((leaf) => leaf.visible);
+    }
+
+    _findLeaf(node, window) {
+        if (!node) return null;
+        if (node.isLeaf) return node.window === window ? node : null;
+        return this._findLeaf(node.children[0], window) || this._findLeaf(node.children[1], window);
+    }
+
+    _findLeafAt(node, x, y) {
+        if (!node || !node.visible) return null;
+        const box = node.box;
+        if (x < box.x || x > box.x + box.width || y < box.y || y > box.y + box.height) return null;
+        if (node.isLeaf) return node;
+        return this._findLeafAt(node.children[0], x, y) || this._findLeafAt(node.children[1], x, y);
+    }
+
+    /** Removes a leaf; its sibling takes the place of their parent. Returns the new root. */
+    _removeLeaf(root, leaf) {
+        const parent = leaf.parent;
+        if (!parent) return null;
+        const sibling = parent.children[parent.children[0] === leaf ? 1 : 0];
+        const grand = parent.parent;
+        sibling.parent = grand;
+        if (!grand) return sibling;
+        grand.children[grand.children[0] === parent ? 0 : 1] = sibling;
+        return root;
+    }
+
+    // --- Insertion ---
+
+    /**
+     * Picks the leaf a new window splits, from its neighbours in the window order. That order already
+     * follows the "New Window Placement" setting, so End continues the classic Fibonacci spiral
+     * (Right -> Down -> Right -> Down) and Left / Right of Active split the focused window.
+     * @returns {{leaf: DwindleNode, first: boolean}} first = the new window goes left of / above the leaf
+     */
+    _findInsertTarget(root, windows, index) {
+        const placement = this.getSettings().windowSpawnPlacement;
+        const insertBefore = (placement === 0 || placement === 2);
+        const search = (step) => {
+            for (let i = index + step; i >= 0 && i < windows.length; i += step) {
+                const leaf = this._findLeaf(root, windows[i]);
+                if (leaf) return leaf;
+            }
+            return null;
+        };
+        const preferred = search(insertBefore ? 1 : -1);
+        if (preferred) return { leaf: preferred, first: insertBefore };
+        const other = search(insertBefore ? -1 : 1);
+        if (other) return { leaf: other, first: !insertBefore };
+        // Only windows that are away are left in the tree
+        const leaves = this._getLeaves(root);
+        return { leaf: leaves[leaves.length - 1], first: false };
+    }
+
+    _insertWindow(root, window, target, area, gaps) {
+        const newNode = new DwindleNode(window);
+        if (!root) {
+            newNode.setBox(area.x, area.y, area.width, area.height);
+            return newNode;
+        }
+
+        const softFloorW = Math.min(150, Math.max(40, Math.floor(area.width / 6)));
+        const softFloorH = Math.min(150, Math.max(40, Math.floor(area.height / 6)));
+        const minWidth = (win) => Math.max(softFloorW, GeometryUtils.getMinWidth(win, area.width));
+        const minHeight = (win) => Math.max(softFloorH, GeometryUtils.getMinHeight(win, area.height));
+        const newMinW = minWidth(window);
+        const newMinH = minHeight(window);
+        const fitsBeside = (leaf) => leaf.box.width >= minWidth(leaf.window) + newMinW + gaps.innerHoriz;
+        const fitsBelow = (leaf) => leaf.box.height >= minHeight(leaf.window) + newMinH + gaps.innerVert;
+
+        let leaf = target.leaf;
+        let first = target.first;
+        // Overflow protection: when the target is too small to split without collapsing below minSize, split the
+        // largest leaf that has room, so high window counts (11-50+) stay cleanly tiled with zero overlap.
+        if (leaf.visible && !fitsBeside(leaf) && !fitsBelow(leaf)) {
+            const leaves = this._getVisibleLeaves(root);
+            let bestScore = -1;
+            for (let i = 0; i < leaves.length; i++) {
+                const candidate = leaves[i];
+                const score = candidate.box.width * candidate.box.height +
+                    ((fitsBeside(candidate) || fitsBelow(candidate)) ? 1e12 : 0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    leaf = candidate;
+                }
+            }
+            if (leaf !== target.leaf) first = false;
+        }
+
+        const split = new DwindleNode();
+        const box = leaf.box;
+        const parent = leaf.parent;
+        split.setBox(box.x, box.y, box.width, box.height);
+        split.parent = parent;
+        if (parent) parent.children[parent.children[0] === leaf ? 0 : 1] = split;
+        else root = split;
+
+        // Split direction: whichever fits the minimum sizes, else along the long side of extreme shapes,
+        // else the opposite of the parent. The first split goes right, unless the monitor is portrait.
+        const beside = fitsBeside(leaf);
+        const below = fitsBelow(leaf);
+        if (beside !== below) split.splitTop = below;
+        else if (!parent) split.splitTop = box.height > box.width * 1.2;
+        else if (box.width > box.height * 2.2) split.splitTop = false;
+        else if (box.height > box.width * 2.2) split.splitTop = true;
+        else split.splitTop = !parent.splitTop;
+
+        split.children = first ? [newNode, leaf] : [leaf, newNode];
+        leaf.parent = split;
+        newNode.parent = split;
+
+        // Local update, so the next insertion of this pass sees the right sizes
+        this._computeMinSizes(split, gaps, area);
+        this._arrange(split, gaps, null);
+        return root;
+    }
+
+    // --- Sizing ---
+
+    /**
+     * Single O(N) bottom-up pass that refreshes visibility and minimum sizes in-place on every node.
+     */
+    _computeMinSizes(node, gaps, area) {
+        if (node.isLeaf) {
+            if (!node.visible) return;
+            node._realMinW = GeometryUtils.getMinWidth(node.window, area.width);
+            node._realMinH = GeometryUtils.getMinHeight(node.window, area.height);
+            node._minW = Math.max(40, node._realMinW);
+            node._minH = Math.max(40, node._realMinH);
+            return;
+        }
+        const c0 = node.children[0];
+        const c1 = node.children[1];
+        this._computeMinSizes(c0, gaps, area);
+        this._computeMinSizes(c1, gaps, area);
+        node.visible = c0.visible || c1.visible;
+        if (!c0.visible || !c1.visible) {
+            const only = c0.visible ? c0 : c1;
+            node._minW = only._minW;
+            node._minH = only._minH;
+            node._realMinW = only._realMinW;
+            node._realMinH = only._realMinH;
+            return;
+        }
+        if (!node.splitTop) {
+            node._minW = c0._minW + c1._minW + gaps.innerHoriz;
+            node._minH = Math.max(c0._minH, c1._minH);
+            node._realMinW = c0._realMinW + c1._realMinW + (c0._realMinW > 0 && c1._realMinW > 0 ? gaps.innerHoriz : 0);
+            node._realMinH = Math.max(c0._realMinH, c1._realMinH);
+        } else {
+            node._minW = Math.max(c0._minW, c1._minW);
+            node._minH = c0._minH + c1._minH + gaps.innerVert;
+            node._realMinW = Math.max(c0._realMinW, c1._realMinW);
+            node._realMinH = c0._realMinH + c1._realMinH + (c0._realMinH > 0 && c1._realMinH > 0 ? gaps.innerVert : 0);
+        }
+    }
+
+    /** Direction to split a node: the user's choice, unless only the other one can hold the minimum sizes. */
+    _isStacked(node, gaps) {
+        const c0 = node.children[0];
+        const c1 = node.children[1];
+        const box = node.box;
+        const sumW = c0._realMinW + c1._realMinW;
+        const sumH = c0._realMinH + c1._realMinH;
+        const fitsBeside = sumW === 0 || sumW + gaps.innerHoriz <= box.width;
+        const fitsStacked = sumH === 0 || sumH + gaps.innerVert <= box.height;
+        if (!node.splitTop) {
+            return !fitsBeside && fitsStacked && Math.max(c0._realMinW, c1._realMinW) <= box.width;
+        }
+        return fitsStacked || !fitsBeside || Math.max(c0._realMinH, c1._realMinH) > box.height;
+    }
+
+    /** Divides a length between two children. The parts and the gap always add up to exactly `length`. */
+    _divide(length, wantedGap, ratio, min0, min1) {
+        const gap = Math.min(wantedGap, Math.max(0, length - 2));
+        const available = Math.max(2, length - gap);
+        const minBound = Math.min(20, Math.floor(available / 2));
+        let first;
+        if (min0 + min1 <= available) {
+            first = Math.max(min0, Math.min(available - min1, Math.floor((available / 2) * ratio)));
+        } else {
+            first = Math.floor(available * (min0 / (min0 + min1)));
+        }
+        first = Math.max(minBound, Math.min(available - minBound, first));
+        return { first: first, second: available - first, gap: gap };
+    }
+
+    /** Computes the box of every visible node below `node` and, if `output` is given, moves the windows there. */
+    _arrange(node, gaps, output) {
+        if (!node.visible) return;
+        if (node.isLeaf) {
+            if (output) GeometryUtils.assignWindowRect(node.window, node.box, output);
+            return;
+        }
+        const c0 = node.children[0];
+        const c1 = node.children[1];
+        const box = node.box;
+        if (!c0.visible || !c1.visible) {
+            const only = c0.visible ? c0 : c1;
+            only.setBox(box.x, box.y, box.width, box.height);
+            this._arrange(only, gaps, output);
+            return;
+        }
+
+        node.stacked = this._isStacked(node, gaps);
+        if (node.stacked) {
+            const part = this._divide(box.height, gaps.innerVert, node.splitRatio, c0._minH, c1._minH);
+            c0.setBox(box.x, box.y, box.width, part.first);
+            c1.setBox(box.x, box.y + part.first + part.gap, box.width, part.second);
+        } else {
+            const part = this._divide(box.width, gaps.innerHoriz, node.splitRatio, c0._minW, c1._minW);
+            c0.setBox(box.x, box.y, part.first, box.height);
+            c1.setBox(box.x + part.first + part.gap, box.y, part.second, box.height);
+        }
+        this._arrange(c0, gaps, output);
+        this._arrange(c1, gaps, output);
+    }
+
+    applyLayout(rootTile, windows, output, surfaceId, away = []) {
+        let root = this.trees.get(surfaceId) || null;
+
+        // Refresh which leaves are visible, and drop the ones whose window left this surface
+        const visible = new Set(windows);
+        const hidden = new Set(away);
+        const seated = new Set();
+        const leaves = this._getLeaves(root);
+        for (let i = 0; i < leaves.length; i++) {
+            const leaf = leaves[i];
+            leaf.visible = visible.has(leaf.window);
+            if (leaf.visible) seated.add(leaf.window);
+            else if (!hidden.has(leaf.window)) root = this._removeLeaf(root, leaf);
+        }
+
+        if (windows.length > 0) {
+            const gaps = this.getGaps();
+            const area = this.getSafeArea(output, windows[0]);
+            const measure = () => {
+                root.setBox(area.x, area.y, area.width, area.height);
+                this._computeMinSizes(root, gaps, area);
+            };
+
+            if (seated.size < windows.length) {
+                if (root) {
+                    measure();
+                    this._arrange(root, gaps, null);
+                }
+                for (let i = 0; i < windows.length; i++) {
+                    if (seated.has(windows[i])) continue;
+                    const target = root ? this._findInsertTarget(root, windows, i) : null;
+                    root = this._insertWindow(root, windows[i], target, area, gaps);
+                }
+            }
+            measure();
+            this._arrange(root, gaps, output);
+            this._publishOrder(surfaceId, root, windows);
+        }
+
+        if (root) this.trees.set(surfaceId, root);
+        else this.trees.delete(surfaceId);
+    }
+
+    // --- Window order ---
+
+    /** Makes the shared window order match the tree, so other layouts show the windows in the same order. */
+    _publishOrder(surfaceId, root, currentOrder) {
+        const order = this._getVisibleLeaves(root).map((leaf) => leaf.window);
+        for (let i = 0; i < order.length; i++) {
+            if (order[i] !== currentOrder[i]) {
+                this.engine.setWindowOrder(surfaceId, order);
+                return;
+            }
+        }
+    }
+
+    adoptOrder(surfaceId, windows) {
+        const root = this.trees.get(surfaceId);
+        if (!root) return;
+        const wanted = new Set(windows);
+        const leaves = this._getLeaves(root).filter((leaf) => wanted.has(leaf.window));
+        const present = new Set(leaves.map((leaf) => leaf.window));
+        const order = windows.filter((window) => present.has(window));
+        for (let i = 0; i < leaves.length; i++) leaves[i].window = order[i];
+    }
+
+    forgetWindow(window) {
+        this.trees.forEach((root, surfaceId) => {
+            const leaf = this._findLeaf(root, window);
+            if (!leaf) return;
+            const next = this._removeLeaf(root, leaf);
+            if (next) this.trees.set(surfaceId, next);
+            else this.trees.delete(surfaceId);
+        });
+    }
+
+    swapWindows(winA, winB, output) {
+        const root = this._getTree(output);
+        const leafA = this._findLeaf(root, winA);
+        const leafB = this._findLeaf(root, winB);
+        if (!leafA || !leafB || leafA === leafB) return false;
+        leafA.window = winB;
+        leafB.window = winA;
+        return true;
+    }
+
+    dropWindow(window, output, windows) {
+        const surfaceId = WorkspaceUtils.getCurrentSurfaceId(output);
+        const root = this.trees.get(surfaceId);
+        const geom = window.frameGeometry;
+        const target = this._findLeafAt(root, geom.x + geom.width / 2, geom.y + geom.height / 2);
+        if (!target || target.window === window) return;
+
+        const leaves = this._getVisibleLeaves(root);
+        const order = leaves.map((leaf) => leaf.window);
+        const from = order.indexOf(window);
+        const to = leaves.indexOf(target);
+        if (from === -1) return;
+        order.splice(to, 0, order.splice(from, 1)[0]);
+        for (let i = 0; i < leaves.length; i++) leaves[i].window = order[i];
+        this.engine.setWindowOrder(surfaceId, order);
+    }
+
+    // --- Resizing ---
+
+    /** Nearest split above a leaf whose two sides are both visible, optionally in one direction only. */
+    _findSplit(leaf, stacked = null) {
+        for (let node = leaf; node.parent; node = node.parent) {
+            const split = node.parent;
+            if (split.children[0].visible && split.children[1].visible && (stacked === null || split.stacked === stacked)) {
+                return { split: split, child: node };
+            }
         }
         return null;
     }
 
-    _findLeafAtPoint(node, x, y) {
-        if (!node) return null;
-        if (x < node.box.x || x > node.box.x + node.box.width || y < node.box.y || y > node.box.y + node.box.height) {
-            return null;
-        }
-        if (node.isLeaf) return node;
-        return this._findLeafAtPoint(node.children[0], x, y) || this._findLeafAtPoint(node.children[1], x, y);
-    }
-
-    _getFirstLeaf(node) {
-        if (!node) return null;
-        if (node.isLeaf) return node;
-        return this._getFirstLeaf(node.children[0]) || this._getFirstLeaf(node.children[1]);
-    }
-
-    _getLastLeaf(node) {
-        if (!node) return null;
-        if (node.isLeaf) return node;
-        return this._getLastLeaf(node.children[1]) || this._getLastLeaf(node.children[0]);
-    }
-
-    _removeNode(root, leaf) {
-        if (!leaf || !root) return root;
-        if (leaf === root) return null;
-
-        const parent = leaf.parent;
-        if (!parent) return root;
-
-        const sibling = (parent.children[0] === leaf) ? parent.children[1] : parent.children[0];
-        const grand = parent.parent;
-
-        if (grand) {
-            if (grand.children[0] === parent) grand.children[0] = sibling;
-            else grand.children[1] = sibling;
-            if (sibling) sibling.parent = grand;
-        } else {
-            root = sibling;
-            if (sibling) sibling.parent = null;
-        }
-        return root;
-    }
-
-    _insertWindow(root, newWin, area, gaps) {
-        const g = gaps || { innerVert: 8, innerHoriz: 8 };
-        if (!root) {
-            const node = new DwindleNode(newWin);
-            node.box.x = area.x; node.box.y = area.y; node.box.width = area.width; node.box.height = area.height;
-            return node;
-        }
-
-        // Classic Fibonacci spiral: always split the spiral tail (_getLastLeaf), never the focused master pane,
-        // placing each new window into children[1] (Right -> Down -> Right -> Down -> ...).
-        let targetLeaf = this._getLastLeaf(root);
-
-        if (!targetLeaf) {
-            const node = new DwindleNode(newWin);
-            node.box.x = area.x; node.box.y = area.y; node.box.width = area.width; node.box.height = area.height;
-            return node;
-        }
-
-        const innerH = Math.max(0, g.innerHoriz || 0);
-        const innerV = Math.max(0, g.innerVert || 0);
-        const softFloorW = Math.min(150, Math.max(40, Math.floor(area.width / 6)));
-        const softFloorH = Math.min(150, Math.max(40, Math.floor(area.height / 6)));
-        const newMinW = Math.max(softFloorW, this._getLeafRealMinW(newWin, area.width));
-        const newMinH = Math.max(softFloorH, this._getLeafRealMinH(newWin, area.height));
-
-        const canFitSplit = (leaf) => {
-            const tMinW = Math.max(softFloorW, this._getLeafRealMinW(leaf.window, area.width));
-            const tMinH = Math.max(softFloorH, this._getLeafRealMinH(leaf.window, area.height));
-            const fitH = leaf.box.width >= (tMinW + newMinW + innerH);
-            const fitV = leaf.box.height >= (tMinH + newMinH + innerV);
-            return { fitH: fitH, fitV: fitV };
-        };
-
-        let fit = canFitSplit(targetLeaf);
-        // Overflow protection: when the spiral tail becomes too small to split without collapsing below minSize,
-        // automatically split the largest leaf so high window counts (11-50+) stay cleanly tiled with zero overlap.
-        if (!fit.fitH && !fit.fitV) {
-            const allLeaves = this._getAllLeaves(root);
-            let bestLeaf = null;
-            let bestScore = -1;
-            let bestFit = null;
-            for (let i = 0; i < allLeaves.length; i++) {
-                const cand = allLeaves[i];
-                const cf = canFitSplit(cand);
-                const areaScore = cand.box.width * cand.box.height;
-                const bonus = (cf.fitH || cf.fitV) ? 1e12 : 0;
-                const score = bonus + areaScore;
-                if (score > bestScore) {
-                    bestScore = score;
-                    bestLeaf = cand;
-                    bestFit = cf;
-                }
-            }
-            if (bestLeaf && bestLeaf !== targetLeaf) {
-                targetLeaf = bestLeaf;
-                fit = bestFit;
-            }
-        }
-
-        const newParent = new DwindleNode(null);
-        newParent.box.x = targetLeaf.box.x;
-        newParent.box.y = targetLeaf.box.y;
-        newParent.box.width = targetLeaf.box.width;
-        newParent.box.height = targetLeaf.box.height;
-        newParent.parent = targetLeaf.parent;
-
-        if (targetLeaf.parent) {
-            if (targetLeaf.parent.children[0] === targetLeaf) targetLeaf.parent.children[0] = newParent;
-            else targetLeaf.parent.children[1] = newParent;
-        } else if (targetLeaf === root) {
-            root = newParent;
-        }
-
-        const newNode = new DwindleNode(newWin);
-
-        // Guaranteed Right -> Down -> Right -> Down Fibonacci spiral:
-        // 1. Honor hard minSize feasibility when only one axis fits.
-        // 2. First split opens Right (horizontal) unless monitor is clearly portrait.
-        // 3. Subsequent splits alternate from parent (Right -> Down -> Right -> Down) unless box aspect is extreme.
-        if (fit.fitH && !fit.fitV) {
-            newParent.splitTop = false;
-        } else if (fit.fitV && !fit.fitH) {
-            newParent.splitTop = true;
-        } else if (!newParent.parent) {
-            newParent.splitTop = (newParent.box.height > newParent.box.width * 1.2);
-        } else {
-            const bw = newParent.box.width;
-            const bh = newParent.box.height;
-            if (bw > bh * 2.2) {
-                newParent.splitTop = false;
-            } else if (bh > bw * 2.2) {
-                newParent.splitTop = true;
-            } else {
-                newParent.splitTop = !newParent.parent.splitTop;
-            }
-        }
-        newParent.splitRatio = 1.0;
-
-        newParent.children[0] = targetLeaf;
-        newParent.children[1] = newNode;
-        targetLeaf.parent = newParent;
-        newNode.parent = newParent;
-
-        // O(1) local box update for the newly split pair
-        this._computeSubtreeMinSizes(newParent, innerH, innerV, area.width, area.height);
-        this._recalcSizePosRecursive(newParent, g, false, area);
-        return root;
-    }
-
-    resizeWindow(window, dir, step, output) {
-        if (!window || !output || !step) return false;
-        const key = this._getKey(output);
-        const root = this.trees.get(key);
-        if (!root) return false;
-        const leaf = this._findLeafByWindow(root, window);
-        if (!leaf || !leaf.parent) return false;
-
-        const gaps = this._getGaps();
-        const isVerticalMove = (dir === "up" || dir === "down");
-        let curr = leaf;
-        while (curr.parent) {
-            if (curr.parent.splitTop === isVerticalMove) {
-                const gap = isVerticalMove ? gaps.innerVert : gaps.innerHoriz;
-                const boxDim = Math.max(20, (isVerticalMove ? curr.parent.box.height : curr.parent.box.width) - gap);
-                if (boxDim <= 0) break;
-                const ratioDelta = (step * 2.0) / boxDim;
-                const isFirstChild = (curr.parent.children[0] === curr);
-                const sign = (dir === "right" || dir === "down") ? 1 : -1;
-                const delta = isFirstChild ? (sign * ratioDelta) : (-sign * ratioDelta);
-                let newRatio = curr.parent.splitRatio + delta;
-                newRatio = Math.min(1.8, Math.max(0.2, newRatio));
-                curr.parent.splitRatio = newRatio;
-                print(`[Hilbert Dwindle] Adjusted splitRatio of container to ${newRatio.toFixed(2)} (${dir})`);
-                return true;
-            }
-            curr = curr.parent;
-        }
-        return false;
-    }
-
-    toggleSplitDirection(window, output) {
-        if (!window || !output) return false;
-        const key = this._getKey(output);
-        const root = this.trees.get(key);
-        if (!root) return false;
-
-        const leaf = this._findLeafByWindow(root, window);
-        if (!leaf || !leaf.parent) return false;
-
-        leaf.parent.splitTop = !leaf.parent.splitTop;
-        leaf.parent.splitRatio = 1.0;
-
-        print(`[Hilbert Dwindle] Toggled split direction for '${window.caption}'`);
+    /** Sets the size of a split's first child, in pixels out of `available`. */
+    _setFirstSize(split, first, available) {
+        const ratio = Math.max(0.15, Math.min(1.85, first * 2 / Math.max(2, available)));
+        if (Math.abs(ratio - split.splitRatio) < 0.001) return false;
+        split.splitRatio = ratio;
         return true;
     }
 
-    _recalcSizePosRecursive(node, gaps, applyToWindows = true, screenArea = null) {
-        if (!node) return;
-
-        if (node.isLeaf && node.window) {
-            if (applyToWindows) {
-                GeometryUtils.assignWindowRect(node.window, node.box);
+    /**
+     * Moves the border at one side of a leaf by `delta` pixels.
+     * @param {0|1} side 0 = the border after the leaf (right / bottom), 1 = the border before it (left / top)
+     * @returns {boolean} False if there is no border, because that side is the edge of the layout
+     */
+    _moveBorder(leaf, stacked, side, delta) {
+        const axis = stacked ? "height" : "width";
+        const growth = side === 0 ? delta : -delta;
+        const inner = [];
+        for (let node = leaf; node.parent; node = node.parent) {
+            const split = node.parent;
+            const c0 = split.children[0];
+            const c1 = split.children[1];
+            if (split.stacked !== stacked || !c0.visible || !c1.visible) continue;
+            const available = c0.box[axis] + c1.box[axis];
+            if (split.children[side] !== node) {
+                inner.push({ split: split, isFirst: c0 === node, available: available });
+                continue;
             }
-            return;
-        }
-
-        const c0 = node.children[0];
-        const c1 = node.children[1];
-        if (!node.isLeaf && c0 && c1) {
-            const innerHoriz = Math.max(0, typeof gaps.innerHoriz === "number" ? gaps.innerHoriz : 8);
-            const innerVert = Math.max(0, typeof gaps.innerVert === "number" ? gaps.innerVert : 8);
-            const nb = node.box;
-
-            // Only override split axis if current axis has a hard minSize impossibility AND perpendicular axis fits cleanly
-            let useVert = node.splitTop;
-            if (!useVert) {
-                const needH = c0._realMinW + c1._realMinW + innerHoriz;
-                if ((c0._realMinW > 0 || c1._realMinW > 0) && needH > nb.width) {
-                    const needV = c0._realMinH + c1._realMinH + innerVert;
-                    if (needV <= nb.height && Math.max(c0._realMinW, c1._realMinW) <= nb.width) {
-                        useVert = true;
-                    }
-                }
-            } else {
-                const needV = c0._realMinH + c1._realMinH + innerVert;
-                if ((c0._realMinH > 0 || c1._realMinH > 0) && needV > nb.height) {
-                    const needH = c0._realMinW + c1._realMinW + innerHoriz;
-                    if (needH <= nb.width && Math.max(c0._realMinH, c1._realMinH) <= nb.height) {
-                        useVert = false;
-                    }
-                }
+            this._setFirstSize(split, c0.box[axis] + delta, available);
+            // Everything inside grew as well: give it all to the leaf, so its neighbours there keep their size
+            for (let i = 0; i < inner.length; i++) {
+                const it = inner[i];
+                const first = it.split.children[0].box[axis] + (it.isFirst ? growth : 0);
+                this._setFirstSize(it.split, first, it.available + growth);
             }
-
-            if (!useVert) {
-                // Horizontal split (left / right): never invent space beyond nb.width
-                const effGap = Math.min(innerHoriz, Math.max(0, nb.width - 2));
-                const availW = Math.max(2, nb.width - effGap);
-                const m0W = c0._minW;
-                const m1W = c1._minW;
-                let firstW = Math.floor((availW / 2.0) * node.splitRatio);
-                if (m0W + m1W <= availW) {
-                    firstW = Math.max(m0W, Math.min(availW - m1W, firstW));
-                } else {
-                    const totalMin = Math.max(1, m0W + m1W);
-                    firstW = Math.floor(availW * (m0W / totalMin));
-                }
-                const minBound = Math.min(20, Math.floor(availW / 2));
-                firstW = Math.max(minBound, Math.min(availW - minBound, firstW));
-
-                c0.box.x = nb.x; c0.box.y = nb.y; c0.box.width = firstW; c0.box.height = nb.height;
-                c1.box.x = nb.x + firstW + effGap; c1.box.y = nb.y; c1.box.width = availW - firstW; c1.box.height = nb.height;
-            } else {
-                // Vertical split (top / bottom): never invent space beyond nb.height
-                const effGap = Math.min(innerVert, Math.max(0, nb.height - 2));
-                const availH = Math.max(2, nb.height - effGap);
-                const m0H = c0._minH;
-                const m1H = c1._minH;
-                let firstH = Math.floor((availH / 2.0) * node.splitRatio);
-                if (m0H + m1H <= availH) {
-                    firstH = Math.max(m0H, Math.min(availH - m1H, firstH));
-                } else {
-                    const totalMin = Math.max(1, m0H + m1H);
-                    firstH = Math.floor(availH * (m0H / totalMin));
-                }
-                const minBound = Math.min(20, Math.floor(availH / 2));
-                firstH = Math.max(minBound, Math.min(availH - minBound, firstH));
-
-                c0.box.x = nb.x; c0.box.y = nb.y; c0.box.width = nb.width; c0.box.height = firstH;
-                c1.box.x = nb.x; c1.box.y = nb.y + firstH + effGap; c1.box.width = nb.width; c1.box.height = availH - firstH;
-            }
-
-            this._recalcSizePosRecursive(c0, gaps, applyToWindows, screenArea);
-            this._recalcSizePosRecursive(c1, gaps, applyToWindows, screenArea);
-        }
-    }
-
-    applyLayout(rootTile, windows, output, surfaceId = null) {
-        const key = surfaceId || this._getKey(output);
-        if (!windows || windows.length === 0 || !output) {
-            this.trees.delete(key);
-            return;
-        }
-
-        const area = WorkspaceUtils.getUsableArea(output, windows[0]);
-        const gaps = this._getGaps();
-        const safeArea = GeometryUtils.computeSafeArea(area, gaps);
-
-        let root = this.trees.get(key) || null;
-        const windowSet = new Set(windows);
-
-        let removedAny = false;
-        const leafWinSet = new Set();
-        if (root) {
-            const currentLeaves = this._getAllLeaves(root);
-            for (let i = 0; i < currentLeaves.length; i++) {
-                const leaf = currentLeaves[i];
-                if (!windowSet.has(leaf.window)) {
-                    root = this._removeNode(root, leaf);
-                    removedAny = true;
-                } else {
-                    leafWinSet.add(leaf.window);
-                }
-            }
-        }
-
-        const toInsert = [];
-        for (let i = 0; i < windows.length; i++) {
-            if (!leafWinSet.has(windows[i])) toInsert.push(windows[i]);
-        }
-
-        const isFreshRebuild = (root === null && toInsert.length > 1);
-        if (isFreshRebuild && this.engine && this.engine.registry) {
-            const reg = this.engine.registry;
-            toInsert.sort((a, b) => {
-                const ea = reg.getEntry(a);
-                const eb = reg.getEntry(b);
-                const oa = ea && typeof ea.absoluteOrder === "number" ? ea.absoluteOrder : 999999;
-                const ob = eb && typeof eb.absoluteOrder === "number" ? eb.absoluteOrder : 999999;
-                return oa - ob;
-            });
-        }
-        if (toInsert.length > 0 && root) {
-            const rb = root.box;
-            if (removedAny || rb.x !== safeArea.x || rb.y !== safeArea.y || rb.width !== safeArea.width || rb.height !== safeArea.height) {
-                rb.x = safeArea.x; rb.y = safeArea.y; rb.width = safeArea.width; rb.height = safeArea.height;
-                this._computeSubtreeMinSizes(root, gaps.innerHoriz, gaps.innerVert, safeArea.width, safeArea.height);
-                this._recalcSizePosRecursive(root, gaps, false, safeArea);
-            }
-        }
-
-        for (let i = 0; i < toInsert.length; i++) {
-            const win = toInsert[i];
-            delete win._hilbertSpawnTarget;
-            root = this._insertWindow(root, win, safeArea, gaps);
-            leafWinSet.add(win);
-        }
-
-        this.trees.set(key, root);
-
-        if (root) {
-            root.box.x = safeArea.x;
-            root.box.y = safeArea.y;
-            root.box.width = safeArea.width;
-            root.box.height = safeArea.height;
-            this._computeSubtreeMinSizes(root, gaps.innerHoriz, gaps.innerVert, safeArea.width, safeArea.height);
-            this._recalcSizePosRecursive(root, gaps, true, safeArea);
-        }
-    }
-
-    swapWindows(winA, winB, output) {
-        if (!winA || !winB || winA === winB || !output) return false;
-        const key = this._getKey(output);
-        const root = this.trees.get(key);
-        if (!root) return false;
-        const leafA = this._findLeafByWindow(root, winA);
-        const leafB = this._findLeafByWindow(root, winB);
-        if (leafA && leafB) {
-            leafA.window = winB;
-            leafB.window = winA;
-            print(`[Hilbert Dwindle] Swapped tree nodes between '${winA.caption}' and '${winB.caption}'`);
             return true;
         }
         return false;
     }
 
-    handleWindowInteractiveEvent(window, output, windows, isDrop = false) {
-        if (!window || !output) return;
-        const key = this._getKey(output);
-        const root = this.trees.get(key);
-        if (!root) return;
-
-        const leaf = this._findLeafByWindow(root, window);
+    resizeByEdges(window, output, windows, edges) {
+        const leaf = this._findLeaf(this._getTree(output), window);
         if (!leaf) return;
+        // An edge at the side of the screen has no border to move, so the opposite border takes over
+        const resize = (stacked, startDelta, endDelta) => {
+            if (startDelta && !this._moveBorder(leaf, stacked, 1, startDelta)) this._moveBorder(leaf, stacked, 0, -startDelta);
+            if (endDelta && !this._moveBorder(leaf, stacked, 0, endDelta)) this._moveBorder(leaf, stacked, 1, -endDelta);
+        };
+        resize(false, edges.left, edges.right);
+        resize(true, edges.top, edges.bottom);
+    }
 
-        const geom = window.frameGeometry;
-        if (!geom) return;
+    resizeWindow(window, dir, step, output) {
+        const leaf = this._findLeaf(this._getTree(output), window);
+        if (!leaf) return false;
+        const stacked = (dir === "up" || dir === "down");
+        const found = this._findSplit(leaf, stacked);
+        if (!found) return false;
+        const growth = (dir === "right" || dir === "down") ? step : -step;
+        const c0 = found.split.children[0];
+        const c1 = found.split.children[1];
+        const axis = stacked ? "height" : "width";
+        const first = c0.box[axis] + (c0 === found.child ? growth : -growth);
+        return this._setFirstSize(found.split, first, c0.box[axis] + c1.box[axis]);
+    }
 
-        const centerX = geom.x + geom.width / 2.0;
-        const centerY = geom.y + geom.height / 2.0;
-
-        // 1. Check drag-drop action (Untile & Float or Shift-Reorder)
-        if (isDrop) {
-            const gen = (this.engine && this.engine.configManager && typeof this.engine.configManager.getGeneralSettings === "function")
-                ? this.engine.configManager.getGeneralSettings() : {};
-            const dragAction = typeof gen.dragAction === "number" ? gen.dragAction : 0;
-            const movedPos = (Math.abs(geom.x - leaf.box.x) > 15 || Math.abs(geom.y - leaf.box.y) > 15);
-            if (dragAction === 1 && (window._hilbertInteractiveMoved || movedPos)) {
-                return { float: true };
-            }
-
-            const targetLeaf = this._findLeafAtPoint(root, centerX, centerY);
-            if (targetLeaf && targetLeaf !== leaf && targetLeaf.window && targetLeaf.window !== window) {
-                const allLeaves = this._getAllLeaves(root);
-                const fromIdx = allLeaves.indexOf(leaf);
-                const toIdx = allLeaves.indexOf(targetLeaf);
-                if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
-                    const order = allLeaves.map(l => l.window);
-                    const movedWin = order.splice(fromIdx, 1)[0];
-                    order.splice(toIdx, 0, movedWin);
-                    for (let i = 0; i < allLeaves.length; i++) {
-                        allLeaves[i].window = order[i];
-                    }
-                    // Synchronize WindowRegistry layoutPosition & engine.windowOrderMap with new leaf order
-                    if (this.engine && this.engine.registry) {
-                        const reg = this.engine.registry;
-                        const positions = new Array(order.length);
-                        for (let i = 0; i < order.length; i++) {
-                            const e = reg.getEntry(order[i]);
-                            positions[i] = (e && typeof e.layoutPosition === "number") ? e.layoutPosition : ((i + 1) * 10);
-                        }
-                        positions.sort((a, b) => a - b);
-                        for (let i = 0; i < order.length; i++) {
-                            const e = reg.getEntry(order[i]);
-                            if (e) e.layoutPosition = positions[i];
-                        }
-                    }
-                    if (this.engine && this.engine.windowOrderMap) {
-                        this.engine.windowOrderMap.set(key, order.slice());
-                    }
-                    print(`[Hilbert Dwindle] Replaced window order: moved ${window.caption} to index ${toIdx}`);
-                    return;
-                }
-            }
-        }
-
-        // 2. Border resize: accurately subtract inner gap from parent container box
-        if (!isDrop && (!window.resize || window.move)) return;
-        const widthDiff = Math.abs(geom.width - leaf.box.width);
-        const heightDiff = Math.abs(geom.height - leaf.box.height);
-
-        if (widthDiff > 6 || heightDiff > 6) {
-            const gaps = this._getGaps();
-            if (widthDiff >= heightDiff) {
-                let curr = leaf;
-                while (curr.parent) {
-                    if (!curr.parent.splitTop && curr.parent.children[0] && curr.parent.children[1]) {
-                        const effGap = Math.min(gaps.innerHoriz, Math.max(0, curr.parent.box.width - 2));
-                        const availW = Math.max(20, curr.parent.box.width - effGap);
-                        const targetHalfW = availW / 2.0;
-                        if (targetHalfW > 10) {
-                            if (curr === curr.parent.children[0]) {
-                                curr.parent.splitRatio = Math.max(0.15, Math.min(1.85, geom.width / targetHalfW));
-                            } else {
-                                const leftW = availW - geom.width;
-                                curr.parent.splitRatio = Math.max(0.15, Math.min(1.85, leftW / targetHalfW));
-                            }
-                        }
-                        break;
-                    }
-                    curr = curr.parent;
-                }
-            } else {
-                let curr = leaf;
-                while (curr.parent) {
-                    if (curr.parent.splitTop && curr.parent.children[0] && curr.parent.children[1]) {
-                        const effGap = Math.min(gaps.innerVert, Math.max(0, curr.parent.box.height - 2));
-                        const availH = Math.max(20, curr.parent.box.height - effGap);
-                        const targetHalfH = availH / 2.0;
-                        if (targetHalfH > 10) {
-                            if (curr === curr.parent.children[0]) {
-                                curr.parent.splitRatio = Math.max(0.15, Math.min(1.85, geom.height / targetHalfH));
-                            } else {
-                                const topH = availH - geom.height;
-                                curr.parent.splitRatio = Math.max(0.15, Math.min(1.85, topH / targetHalfH));
-                            }
-                        }
-                        break;
-                    }
-                    curr = curr.parent;
-                }
-            }
-        }
+    toggleSplitDirection(window, output) {
+        const leaf = this._findLeaf(this._getTree(output), window);
+        const found = leaf ? this._findSplit(leaf) : null;
+        if (!found) return false;
+        found.split.splitTop = !found.split.splitTop;
+        found.split.splitRatio = 1.0;
+        return true;
     }
 }

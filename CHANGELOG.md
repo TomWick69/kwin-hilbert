@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **New default keys**, because Spectacle and KScreen already use the old ones: focus / move / widen right are now `Meta+N`, `Meta+Shift+N` and `Meta+Ctrl+N`, and pseudo-tile is `Meta+Shift+Y`. The installer resets these four once if they had no working key. Keys that you chose yourself stay.
+- `rules.json` applies as soon as you save it while `hilbert-osd` is running, and a mistake in it is reported on screen.
+- Rules from `rules.json` win over the exclusion lists, and its `general` section now has an effect.
+- Apps titled "Settings", "Preferences" or "Desktop" are tiled. Fixed-size windows float.
+- `install.sh` loads Hilbert into the running session, stops with an error if something is missing, and has `--uninstall`, which also removes shortcuts and settings. `package.sh` works from any folder, and `--install` is the same as `--live-reload`.
+- Releases contain the tray and `hilbert-osd` as Python files instead of PyInstaller binaries, and need `python-pyqt6`. A packed tray cannot use the system's Kirigami, so it never started.
+
+### Fixed
+- **Layouts**: Windows return to their place after fullscreen, minimize, maximize and layout or desktop switches. Dragging a border moves that border, corners move both. Niri columns no longer appear on the neighboring monitor. Columns: "Increase Width" never makes a window narrower.
+- **Placement**: Dwindle follows the "New Window Placement" setting. Windows return to their monitor after a replug. "Keep Above" windows no longer share a tile. Windows on other Activities no longer take up space. Floating a window restores its last floating place and keeps small apps small.
+- **Plasma 6.7+**: Separate virtual desktops for each monitor are supported.
+- **Rules**: A rule with a mistake is skipped instead of matching every window. Every change of a rule applies to open windows.
+- **Shortcuts**: Custom shortcuts fire once after a hot-reload, accept arguments such as `set_layout dwindle`, and can be edited in System Settings and the tray without losing lines.
+- **Tray**: Opening it no longer changes your settings, and it stays open while Hilbert is being reloaded.
+- **Watchdog**: `hilbert-osd` starts Hilbert again after KWin dropped it.
+- **Pause and lock screen**: Changes made in the meantime are picked up afterwards.
+
+### Security
+- Window titles are no longer written to the log. A web page or document could use its title to show fake Hilbert messages, and private titles ended up in the log file.
+- The log file can only be read by you, and text from logs is escaped in notifications.
+- The release workflow uses only GitHub's own checkout action, pinned to a commit, and only its release job may write to the repository.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

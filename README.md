@@ -30,7 +30,7 @@ Traditional tiling scripts on KDE often fight the compositor, causing full-scree
   - **All Floating**: Untiles windows with centered cascaded placement and full keyboard nudge, resize, and maximize support.
 - **Silent, Keyboard-First Ergonomics**: Every tiling action—including native `Meta + F` maximize/restore—works purely from the keyboard with zero notification spam.
 - **Dynamic 3-Tier Gap Engine**: Unified padding, simple inner/outer gaps, or independent directional gaps.
-- **Native Tray Settings & Watchdog**: `hilbert-tray` provides a Kirigami Settings Dashboard (with fast direct KConfig reads and debounced writes), while `hilbert-osd` provides rotating logs, crash alerts, and a liveness watchdog.
+- **Native Tray Settings & Watchdog**: `hilbert-tray` provides a Kirigami Settings Dashboard (with fast direct KConfig reads and debounced writes), while `hilbert-osd` applies `rules.json` as you save it and provides rotating logs, crash alerts, and a liveness watchdog.
 
 ---
 
@@ -69,7 +69,7 @@ Traditional tiling scripts on KDE often fight the compositor, causing full-scree
 | `org.kde.kwin.hilbert` | Core KWin 6 declarative tiling engine (`Dwindle`, `Niri`, `Master & Stack`, `Floating`) |
 | `hilbert_animations` | Companion KWin 6 scripted effect for zero-flash tiled pop-in and `OutExpo` geometry glides |
 | `hilbert-tray` | System tray applet & Kirigami Settings Dashboard (`~/.config/autostart/hilbert-tray.desktop`) |
-| `hilbert-osd` | User systemd companion service (`hilbert-osd.service`) for rotating logs, crash alerts, and liveness watchdog |
+| `hilbert-osd` | User systemd companion service (`hilbert-osd.service`) that loads `rules.json`, keeps rotating logs, shows crash alerts, and restarts Hilbert if KWin drops it |
 
 ---
 
@@ -77,7 +77,12 @@ Traditional tiling scripts on KDE often fight the compositor, causing full-scree
 
 ### Requirements
 - KDE Plasma **6.0+** on **Wayland** (`kpackagetool6`, `qdbus6`, `kwriteconfig6`)
-- Python 3 (for companion `hilbert-osd` and `hilbert-tray`)
+- Python 3 and PyQt6 (for the companions `hilbert-osd` and `hilbert-tray`)
+
+On Arch Linux:
+```bash
+sudo pacman -S --needed python-pyqt6 qt6-tools
+```
 
 ### From Source (Recommended)
 1. **Clone the repository:**
@@ -89,20 +94,20 @@ cd kwin-hilbert
 ```bash
 ./package.sh --live-reload
 ```
-This builds `hilbert.kwinscript`, installs/upgrades it via `kpackagetool6`, installs and enables the `hilbert_animations` KWin effect, installs the `hilbert-osd.service` user systemd unit and tray autostart entry, and live-reloads everything into your running KWin session without logging out.
+This builds `hilbert.kwinscript`, installs/upgrades it via `kpackagetool6`, installs and enables the `hilbert_animations` KWin effect, installs the `hilbert-osd.service` user systemd unit and tray autostart entry, and live-reloads everything into your running KWin session without logging out. `./package.sh` without an option only builds the file.
 
 ### From a Release Archive
-Extract the release ZIP and run:
+Extract the whole release ZIP and run:
 ```bash
 ./install.sh
 ```
-Then log out and log back in.
+Hilbert starts right away, without logging out.
 
 ---
 
 ## Default Shortcuts
 
-All 26 shortcuts are registered under **System Settings → Keyboard → Shortcuts → KWin** and can be customized freely. Keybind presses operate silently without sending notification popups.
+All 26 shortcuts are registered under **System Settings → Keyboard → Shortcuts → KWin** and can be customized freely. The defaults avoid the keys that Plasma itself uses, such as `Meta + L` (lock screen), `Meta + P` (switch displays) and `Meta + R` (Spectacle). Keybind presses operate silently without sending notification popups.
 
 ### General & Window State
 | Shortcut | Action |
@@ -117,15 +122,15 @@ All 26 shortcuts are registered under **System Settings → Keyboard → Shortcu
 ### Focus, Move & Resize
 | Action | Left | Down | Up | Right |
 | :--- | :---: | :---: | :---: | :---: |
-| **Focus** | `Meta + H` | `Meta + J` | `Meta + K` | `Meta + R` |
-| **Move / Swap** | `Meta + Shift + H` | `Meta + Shift + J` | `Meta + Shift + K` | `Meta + Shift + R` |
-| **Resize** | `Meta + Ctrl + H` *(width -)* | `Meta + Ctrl + J` *(height -)* | `Meta + Ctrl + K` *(height +)* | `Meta + Ctrl + R` *(width +)* |
+| **Focus** | `Meta + H` | `Meta + J` | `Meta + K` | `Meta + N` |
+| **Move / Swap** | `Meta + Shift + H` | `Meta + Shift + J` | `Meta + Shift + K` | `Meta + Shift + N` |
+| **Resize** | `Meta + Ctrl + H` *(width -)* | `Meta + Ctrl + J` *(height -)* | `Meta + Ctrl + K` *(height +)* | `Meta + Ctrl + N` *(width +)* |
 
 ### Layout-Specific Controls
 | Layout | Shortcut | Action |
 | :--- | :--- | :--- |
 | **Dwindle** | `Meta + Y` | Toggle split direction (horizontal ↔ vertical) |
-| **Dwindle** | `Meta + P` | Toggle pseudo-tiling mode |
+| **Dwindle** | `Meta + Shift + Y` | Toggle pseudo-tiling mode |
 | **Master & Stack** | `Meta + Return` | Promote focused window to Master |
 | **Columns (Niri)** | `Meta + ;` / `Meta + '` | Scroll columns left / right |
 | **Columns (Niri)** | `Meta + [` / `Meta + ]` | Consume / expel window left / right |
@@ -136,21 +141,21 @@ All 26 shortcuts are registered under **System Settings → Keyboard → Shortcu
 ## Configuration & Diagnostics
 
 - **GUI Settings**: Open the **Hilbert** system tray dashboard or **System Settings → Window Management → KWin Scripts → Hilbert**.
-- **Custom Window Rules**: `~/.config/hilbert/rules.json` (hot-reload anytime with `Meta + Ctrl + Shift + R`).
+- **Custom Window Rules**: `~/.config/hilbert/rules.json`. Changes apply as soon as you save the file, as long as `hilbert-osd` is running. See [Documentation/Hilbert.md](Documentation/Hilbert.md#5-customization--configuration-pathways) for the format.
 - **Documentation**: See [Documentation/Hilbert.md](Documentation/Hilbert.md) and [CHANGELOG.md](CHANGELOG.md).
 - **Logs**:
   - KWin live log: `journalctl --user -u plasma-kwin_wayland | grep -i "Hilbert"`
   - Rotating file log: `~/.config/hilbert/hilbert.log`
-  - Daemon logs: `~/.config/hilbert/hilbert-osd.log` and `~/.config/hilbert/hilbert-tray.log`
+  - Companion logs: `~/.config/hilbert/hilbert-osd.log` and `~/.config/hilbert/hilbert-tray.log`
 
 ---
 
 ## Uninstallation
 
 ```bash
-./package.sh --uninstall
+./install.sh --uninstall
 ```
-Log out and back in afterwards to clear any cached KWin script state from memory.
+This stops and removes everything that Hilbert installed, including its shortcuts and settings. Your rules and logs stay in `~/.config/hilbert`; delete that folder if you no longer need them.
 
 ---
 

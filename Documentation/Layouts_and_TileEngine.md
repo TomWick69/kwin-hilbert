@@ -1,6 +1,6 @@
 # Hilbert Layouts & Wayland Tile Engine Architecture
 
-This document details the core mathematical models and Plasma 6 Wayland tile tree algorithms implemented in `/src/layouts/` and `/src/core/TileUtils.js`.
+This document details the core mathematical models and Plasma 6 Wayland tile tree algorithms implemented in `/src/script/layouts/` and `/src/script/utils/GeometryUtils.js`.
 
 ---
 
@@ -42,7 +42,7 @@ classDiagram
 - **Identifier:** `dwindle`
 - **Class:** `DwindleLayout`
 - **Algorithm:**
-  - Builds a recursive binary tree where each new window splits the most recently focused/created leaf tile along its longest edge (`TileUtils.getLongestEdgeDirection`).
+  - Builds a recursive binary tree where each new window splits a leaf tile along its longest edge. **New Window Placement** decides which one: the last tile of the spiral (default), the first, or the focused one.
   - Produces a natural dwindling spiral where area halves at each recursion depth:
     ```
     +-------------------+-------------------+
@@ -80,7 +80,7 @@ classDiagram
 - **Algorithm:**
   - Iterates through all normal windows on the active screen and sets `window.tile = null`.
   - Disables KWin tiling constraints, allowing standard unconstrained mouse drag and resize operations.
-  - Automatically applied as the **default fallback layout** for newly connected secondary monitors to ensure non-intrusive behavior.
+  - Used for newly connected secondary monitors if **Start New Monitors in Floating Mode** is on.
 
 ---
 

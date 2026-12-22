@@ -2,509 +2,233 @@
 // SPDX-FileCopyrightText: 2026 Direktor Contributors (upstream base)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { GeometryUtils } from "../../utils/GeometryUtils.js";
+
+/**
+ * The columns of one surface, and the windows stacked in each of them.
+ *
+ * Column: {
+ *   windows:    every window of the column, top to bottom, including ones that are only away
+ *   visible:    the windows laid out right now
+ *   widthRatio: width chosen by the user as a share of the screen, or 0 for the automatic width
+ *   weights:    Map<window, relative height>, or null when the heights are even
+ *   width:      width in pixels at the last layout pass
+ * }
+ */
 export class NiriGrid {
     constructor() {
         this.columns = [];
-        this._uidSeq = 0;
-        this._winToId = new Map();
-        this._idToWin = new Map();
+    }
+
+    static _createColumn(windows, widthRatio = 0) {
+        return { windows: windows, visible: windows.slice(), widthRatio: widthRatio, weights: null, width: 0 };
+    }
+
+    /** Columns with at least one visible window. A column whose windows are all away takes no space. */
+    getVisibleColumns() {
+        return this.columns.filter((col) => col.visible.length > 0);
+    }
+
+    findColumn(window) {
+        for (let i = 0; i < this.columns.length; i++) {
+            if (this.columns[i].windows.indexOf(window) !== -1) return this.columns[i];
+        }
+        return null;
+    }
+
+    getVisibleOrder() {
+        const order = [];
+        for (let i = 0; i < this.columns.length; i++) {
+            const visible = this.columns[i].visible;
+            for (let j = 0; j < visible.length; j++) order.push(visible[j]);
+        }
+        return order;
     }
 
     /**
-     * Per-grid collision-proof, leak-free window identifier:
-     * returns exact String(internalId) when unique among live windows on this surface,
-     * and disambiguates missing, empty, or duplicate internalIds without leaking closed windows.
+     * Matches the grid to the windows of the surface. New windows get a column next to their
+     * neighbour in the window order; windows that are away keep their slot.
      */
-    getWindowId(win) {
-        if (!win) return "";
-        const existing = this._winToId.get(win);
-        if (existing) return existing;
-        const raw = win.internalId;
-        const rawStr = (raw !== undefined && raw !== null) ? String(raw) : "";
-        let id;
-        if (rawStr !== "" && rawStr !== "undefined" && rawStr !== "null") {
-            const owner = this._idToWin.get(rawStr);
-            if (!owner || owner === win) {
-                id = rawStr;
-            } else {
-                this._uidSeq++;
-                id = rawStr + "#" + this._uidSeq;
-            }
-        } else {
-            this._uidSeq++;
-            id = "__hilbert_uid_" + this._uidSeq;
-        }
-        this._winToId.set(win, id);
-        this._idToWin.set(id, win);
-        return id;
-    }
+    sync(windows, away) {
+        const visible = new Set(windows);
+        const hidden = new Set(away);
+        const seated = new Set();
 
-    static getWindowId(win, grid = null) {
-        if (grid && typeof grid.getWindowId === "function") return grid.getWindowId(win);
-        if (!win) return "";
-        const raw = win.internalId;
-        if (raw !== undefined && raw !== null && String(raw) !== "" && String(raw) !== "undefined" && String(raw) !== "null") {
-            return String(raw);
-        }
-        if (!win._hilbertNiriFallbackId) {
-            NiriGrid._fallbackSeq = (NiriGrid._fallbackSeq || 0) + 1;
-            win._hilbertNiriFallbackId = "__hilbert_uid_" + NiriGrid._fallbackSeq;
-        }
-        return win._hilbertNiriFallbackId;
-    }
-
-    static getWindowMinHeight(win, maxAllowedH) {
-        if (!win) return 0;
-        let mh = 0;
-        const ms = win.minSize;
-        if (ms && typeof ms.height === "number" && ms.height > 0 && ms.height <= maxAllowedH) {
-            mh = Math.ceil(ms.height);
-        }
-        const effH = win._hilbertMinEffectiveHeight;
-        if (typeof effH === "number" && effH > mh && effH <= maxAllowedH) {
-            mh = Math.ceil(effH);
-        }
-        return mh;
-    }
-
-    syncWindows(windows) {
-        const len = windows.length;
-        const liveWinSet = new Set(windows);
-
-        // Prune closed windows from per-grid ID maps so closed KWin.Window objects are never retained
-        if (this._winToId.size > len) {
-            for (const [w, id] of this._winToId.entries()) {
-                if (!liveWinSet.has(w)) {
-                    this._winToId.delete(w);
-                    if (this._idToWin.get(id) === w) this._idToWin.delete(id);
-                }
-            }
-        }
-
-        const winIds = new Array(len);
-        const currentWindowIds = new Set();
-        for (let i = 0; i < len; i++) {
-            const id = this.getWindowId(windows[i]);
-            winIds[i] = id;
-            currentWindowIds.add(id);
-        }
-
-        // Remove closed/unmanaged windows and track surviving IDs
-        const existingIdsInGrid = new Set();
         for (let i = this.columns.length - 1; i >= 0; i--) {
-            const ids = this.columns[i].windowIds;
-            const origLen = ids.length;
-            let writeIdx = 0;
-            for (let j = 0; j < origLen; j++) {
-                const id = ids[j];
-                if (currentWindowIds.has(id)) {
-                    ids[writeIdx++] = id;
-                    existingIdsInGrid.add(id);
-                }
-            }
-            if (writeIdx === 0) {
+            const col = this.columns[i];
+            const kept = col.windows.filter((w) => visible.has(w) || hidden.has(w));
+            if (kept.length === 0) {
                 this.columns.splice(i, 1);
-            } else if (writeIdx !== origLen) {
-                ids.length = writeIdx;
-                this.columns[i].heightRatios = null;
+                continue;
             }
+            if (kept.length !== col.windows.length) {
+                col.windows = kept;
+                col.weights = null;
+            }
+            col.visible = kept.filter((w) => visible.has(w));
+            for (let j = 0; j < col.visible.length; j++) seated.add(col.visible[j]);
         }
 
-        // Fast-path: no new windows to insert
-        if (existingIdsInGrid.size === currentWindowIds.size) {
-            return;
-        }
-
-        // Insert missing windows in O(N) preserving exact neighbor ordering
-        for (let wIdx = 0; wIdx < len; wIdx++) {
-            const nwId = winIds[wIdx];
-            if (existingIdsInGrid.has(nwId)) continue;
-            let insertIdx = 0;
-            if (wIdx > 0) {
-                const prevWId = winIds[wIdx - 1];
-                for (let c = 0; c < this.columns.length; c++) {
-                    if (this.columns[c].windowIds.indexOf(prevWId) !== -1) {
-                        insertIdx = c + 1;
-                        break;
-                    }
-                }
-            }
-            this.columns.splice(insertIdx, 0, {
-                windowIds: [nwId],
-                widthRatio: 0,
-                heightRatios: null
-            });
-            existingIdsInGrid.add(nwId);
+        for (let i = 0; i < windows.length; i++) {
+            if (seated.has(windows[i])) continue;
+            const previous = i > 0 ? this.findColumn(windows[i - 1]) : null;
+            const index = previous ? this.columns.indexOf(previous) + 1 : 0;
+            this.columns.splice(index, 0, NiriGrid._createColumn([windows[i]]));
         }
     }
 
-    _swapGridSlots(cA, rA, cB, rB) {
-        const colA = this.columns[cA];
-        const colB = this.columns[cB];
-        const idA = colA.windowIds[rA];
-        const idB = colB.windowIds[rB];
+    /** Removes a window from its column, and the column if that leaves it empty. */
+    remove(window) {
+        const col = this.findColumn(window);
+        if (!col) return;
+        col.windows = col.windows.filter((w) => w !== window);
+        col.visible = col.visible.filter((w) => w !== window);
+        col.weights = null;
+        if (col.windows.length === 0) this.columns.splice(this.columns.indexOf(col), 1);
+    }
 
-        colA.windowIds[rA] = idB;
-        colB.windowIds[rB] = idA;
-
-        if (cA !== cB) {
-            const tmpRatio = colA.widthRatio;
-            colA.widthRatio = colB.widthRatio;
-            colB.widthRatio = tmpRatio;
-
-            // Migrate heightRatios keys cleanly across columns so no orphaned keys or lost ratios occur
-            if (colA.heightRatios) {
-                const oldA = colA.heightRatios[idA];
-                delete colA.heightRatios[idA];
-                if (typeof oldA === "number") {
-                    colA.heightRatios[idB] = oldA;
-                }
+    /** Seats the windows in the given order without changing the columns or their sizes. */
+    adoptOrder(windows) {
+        const wanted = new Set(windows);
+        const present = new Set();
+        for (let i = 0; i < this.columns.length; i++) {
+            const list = this.columns[i].windows;
+            for (let j = 0; j < list.length; j++) {
+                if (wanted.has(list[j])) present.add(list[j]);
             }
-            if (colB.heightRatios) {
-                const oldB = colB.heightRatios[idB];
-                delete colB.heightRatios[idB];
-                if (typeof oldB === "number") {
-                    colB.heightRatios[idA] = oldB;
-                }
-            }
-        } else if (colA.heightRatios) {
-            const defR = 1.0 / colA.windowIds.length;
-            const valA = typeof colA.heightRatios[idA] === "number" ? colA.heightRatios[idA] : defR;
-            const valB = typeof colA.heightRatios[idB] === "number" ? colA.heightRatios[idB] : defR;
-            colA.heightRatios[idA] = valB;
-            colA.heightRatios[idB] = valA;
+        }
+        const order = windows.filter((w) => present.has(w));
+        let next = 0;
+        for (let i = 0; i < this.columns.length; i++) {
+            const col = this.columns[i];
+            const weights = col.weights ? col.windows.map((w) => col.weights.get(w)) : null;
+            col.windows = col.windows.map((w) => (present.has(w) ? order[next++] : w));
+            if (weights) col.weights = new Map(col.windows.map((w, row) => [w, weights[row]]));
         }
     }
 
     /**
-     * Ensures no multi-window column has hard minimum heights exceeding safeArea.height.
-     * Automatically splits overflowing windows into an adjacent column so tall windows never overlap.
+     * Splits columns whose minimum heights do not fit on the screen, so tall windows never overlap.
      */
-    enforceVerticalFit(safeAreaHeight, innerVert, winById) {
-        const gap = Math.max(0, typeof innerVert === "number" ? innerVert : 8);
-        for (let c = 0; c < this.columns.length; c++) {
-            const col = this.columns[c];
-            if (col.windowIds.length <= 1) continue;
-
-            let accH = 0;
-            let splitAt = -1;
-            for (let r = 0; r < col.windowIds.length; r++) {
-                const w = winById ? winById.get(col.windowIds[r]) : null;
-                const mh = NiriGrid.getWindowMinHeight(w, safeAreaHeight);
-                const nextH = accH + mh + (r > 0 ? gap : 0);
-                if (r > 0 && mh > 0 && nextH > safeAreaHeight) {
-                    splitAt = r;
-                    break;
-                }
-                accH = nextH;
-            }
-            if (splitAt > 0) {
-                const overflow = col.windowIds.splice(splitAt);
-                col.heightRatios = null;
-                this.columns.splice(c + 1, 0, {
-                    windowIds: overflow,
-                    widthRatio: col.widthRatio || 0,
-                    heightRatios: null
-                });
-            }
-        }
-    }
-
-    _canMergeIntoColumn(targetCol, winId, safeArea, innerVert, winById) {
-        if (!safeArea || !winById) return true;
-        const maxH = safeArea.height;
-        const gap = Math.max(0, typeof innerVert === "number" ? innerVert : 8);
-        let sumMin = 0;
-        let hasHardMin = false;
-        for (let i = 0; i < targetCol.windowIds.length; i++) {
-            const mh = NiriGrid.getWindowMinHeight(winById.get(targetCol.windowIds[i]), maxH);
-            if (mh > 0) hasHardMin = true;
-            sumMin += mh;
-        }
-        const addMh = NiriGrid.getWindowMinHeight(winById.get(winId), maxH);
-        if (addMh > 0) hasHardMin = true;
-        sumMin += addMh;
-        if (!hasHardMin) return true;
-        const totalNeeded = sumMin + targetCol.windowIds.length * gap;
-        return totalNeeded <= maxH;
-    }
-
-    applyAction(action, window, safeArea = null, innerVert = 8, winById = null) {
-        if (!action || !window) return false;
-        const winId = this.getWindowId(window);
-        let c = -1, r = -1;
-        for (let sc = 0; sc < this.columns.length; sc++) {
-            const sr = this.columns[sc].windowIds.indexOf(winId);
-            if (sr !== -1) { c = sc; r = sr; break; }
-        }
-        if (c === -1 || r === -1) return false;
-
-        if (action === "consume_left") {
-            if (this.columns[c].windowIds.length === 1) {
-                if (c > 0 && this._canMergeIntoColumn(this.columns[c - 1], winId, safeArea, innerVert, winById)) {
-                    this.columns[c - 1].windowIds.push(winId);
-                    this.columns[c - 1].heightRatios = null;
-                    this.columns.splice(c, 1);
-                    return true;
-                }
-            } else {
-                this.columns[c].windowIds.splice(r, 1);
-                this.columns[c].heightRatios = null;
-                this.columns.splice(c, 0, { windowIds: [winId], widthRatio: 0, heightRatios: null });
-                return true;
-            }
-        } else if (action === "consume_right") {
-            if (this.columns[c].windowIds.length === 1) {
-                if (c < this.columns.length - 1 && this._canMergeIntoColumn(this.columns[c + 1], winId, safeArea, innerVert, winById)) {
-                    this.columns[c + 1].windowIds.push(winId);
-                    this.columns[c + 1].heightRatios = null;
-                    this.columns.splice(c, 1);
-                    return true;
-                }
-            } else {
-                this.columns[c].windowIds.splice(r, 1);
-                this.columns[c].heightRatios = null;
-                this.columns.splice(c + 1, 0, { windowIds: [winId], widthRatio: 0, heightRatios: null });
-                return true;
-            }
-        } else if (action === "consume_into_column") {
-            if (c < this.columns.length - 1) {
-                const rightCol = this.columns[c + 1];
-                if (rightCol.windowIds.length > 0) {
-                    const grabbedId = rightCol.windowIds[0];
-                    if (this._canMergeIntoColumn(this.columns[c], grabbedId, safeArea, innerVert, winById)) {
-                        rightCol.windowIds.splice(0, 1);
-                        this.columns[c].windowIds.push(grabbedId);
-                        this.columns[c].heightRatios = null;
-                        if (rightCol.windowIds.length === 0) {
-                            this.columns.splice(c + 1, 1);
-                        } else {
-                            rightCol.heightRatios = null;
-                        }
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    handleInteractiveEvent(window, windows, isDrop, safeArea, dragAction = 0, winById = null, innerVert = 8) {
-        let didChange = false;
-        const geom = window ? window.frameGeometry : null;
-
-        // Always drain any pending custom action on this window (never leave stuck on window)
-        if (window && window._hilbertPendingNiriAction) {
-            const pendingAction = window._hilbertPendingNiriAction;
-            window._hilbertPendingNiriAction = null;
-            if (this.applyAction(pendingAction, window, safeArea, innerVert, winById)) {
-                didChange = true;
-            }
-        }
-
-        if (!geom) return didChange;
-
-        if (!isDrop && window.resize && !window.move) {
-            const winId = this.getWindowId(window);
-            let col = null;
-            for (let i = 0; i < this.columns.length; i++) {
-                if (this.columns[i].windowIds.indexOf(winId) !== -1) {
-                    col = this.columns[i];
+    enforceVerticalFit(height, gap) {
+        for (let i = 0; i < this.columns.length; i++) {
+            const col = this.columns[i];
+            let used = 0;
+            for (let r = 0; r < col.visible.length; r++) {
+                const min = GeometryUtils.getMinHeight(col.visible[r], height);
+                used += min + (r > 0 ? gap : 0);
+                if (r > 0 && min > 0 && used > height) {
+                    const overflow = NiriGrid._createColumn(col.windows.splice(col.windows.indexOf(col.visible[r])), col.widthRatio);
+                    overflow.visible = col.visible.splice(r);
+                    col.weights = null;
+                    this.columns.splice(i + 1, 0, overflow);
                     break;
                 }
             }
-            if (col && window._hilbertNiriBox) {
-                const widthDiff = Math.abs(geom.width - window._hilbertNiriBox.width);
-                const heightDiff = Math.abs(geom.height - window._hilbertNiriBox.height);
-                if (widthDiff > 6 || heightDiff > 6) {
-                    if (widthDiff >= heightDiff) {
-                        const screenW = (safeArea && safeArea.width > 20) ? safeArea.width : Math.max(20, window._hilbertNiriBox.width);
-                        col.widthRatio = Math.min(1.0, Math.max(0.15, geom.width / screenW));
-                    } else if (col.windowIds.length > 1) {
-                        if (!col.heightRatios) col.heightRatios = {};
-                        const n = col.windowIds.length;
-                        for (let i = 0; i < n; i++) {
-                            const id = col.windowIds[i];
-                            if (typeof col.heightRatios[id] !== "number") col.heightRatios[id] = 1.0 / n;
-                        }
-                        // Use invariant column usable height (NEVER divide old box height by mutated ratio!)
-                        const gap = Math.max(0, typeof innerVert === "number" ? innerVert : 8);
-                        const totalUsableH = (typeof window._hilbertNiriColUsableH === "number" && window._hilbertNiriColUsableH > 10)
-                            ? window._hilbertNiriColUsableH
-                            : Math.max(20, (safeArea ? safeArea.height : 1000) - (n - 1) * gap);
+        }
+    }
 
-                        const minRatio = Math.min(0.1, 0.5 / n);
-                        const maxRatio = 1.0 - minRatio * (n - 1);
-                        const rIdx = col.windowIds.indexOf(winId);
-                        const adjacentIdx = rIdx < n - 1 ? rIdx + 1 : rIdx - 1;
-                        const adjacentId = col.windowIds[adjacentIdx];
+    _canJoin(col, window, height, gap) {
+        let total = GeometryUtils.getMinHeight(window, height);
+        for (let i = 0; i < col.visible.length; i++) {
+            total += GeometryUtils.getMinHeight(col.visible[i], height) + gap;
+        }
+        return total <= height || total === col.visible.length * gap;
+    }
 
-                        const currentRatio = col.heightRatios[winId];
-                        const adjacentRatio = col.heightRatios[adjacentId];
-                        const targetRatio = Math.min(maxRatio, Math.max(minRatio, geom.height / totalUsableH));
-                        let diff = targetRatio - currentRatio;
+    _moveInto(col, window) {
+        this.remove(window);
+        col.windows.push(window);
+        col.visible.push(window);
+        col.weights = null;
+    }
 
-                        if (diff > 0) {
-                            const maxGrow = Math.max(0, adjacentRatio - minRatio);
-                            diff = Math.min(diff, maxGrow);
-                        } else if (diff < 0) {
-                            const maxShrink = Math.max(0, currentRatio - minRatio);
-                            diff = -Math.min(-diff, maxShrink);
-                        }
+    /**
+     * Consume (join the neighbouring column) and expel (leave a shared column).
+     * @returns {boolean} True if the grid changed
+     */
+    applyAction(action, window, height, gap) {
+        const columns = this.getVisibleColumns();
+        const col = this.findColumn(window);
+        const index = columns.indexOf(col);
+        if (index === -1 || col.visible.indexOf(window) === -1) return false;
 
-                        col.heightRatios[winId] = currentRatio + diff;
-                        col.heightRatios[adjacentId] = adjacentRatio - diff;
-                    }
-                    didChange = true;
-                }
-            }
+        if (action === "consume_into_column") {
+            const right = columns[index + 1];
+            if (!right || !this._canJoin(col, right.visible[0], height, gap)) return false;
+            this._moveInto(col, right.visible[0]);
+            return true;
         }
 
-        if (isDrop) {
-            const sourceId = this.getWindowId(window);
-            const movedPos = !window._hilbertNiriBox ||
-                Math.abs(geom.x - window._hilbertNiriBox.x) > 15 ||
-                Math.abs(geom.y - window._hilbertNiriBox.y) > 15;
-            if (dragAction === 1 && (window._hilbertInteractiveMoved || movedPos)) {
-                for (let c = 0; c < this.columns.length; c++) {
-                    const r = this.columns[c].windowIds.indexOf(sourceId);
-                    if (r !== -1) {
-                        this.columns[c].windowIds.splice(r, 1);
-                        if (this.columns[c].windowIds.length === 0) {
-                            this.columns.splice(c, 1);
-                        } else {
-                            this.columns[c].heightRatios = null;
-                        }
-                        return { float: true };
-                    }
-                }
-            } else {
-                if (!winById && windows) {
-                    winById = new Map();
-                    for (let i = 0; i < windows.length; i++) {
-                        winById.set(this.getWindowId(windows[i]), windows[i]);
-                    }
-                }
-                const centerX = geom.x + geom.width / 2.0;
-                const centerY = geom.y + geom.height / 2.0;
-                let swapped = false;
-                for (let c = 0; c < this.columns.length && !swapped; c++) {
-                    const col = this.columns[c];
-                    for (let r = 0; r < col.windowIds.length; r++) {
-                        const targetId = col.windowIds[r];
-                        if (targetId === sourceId) continue;
-
-                        const targetWin = winById ? winById.get(targetId) : null;
-                        if (!targetWin) continue;
-
-                        const box = targetWin._hilbertNiriBox || targetWin.frameGeometry;
-                        if (!box) continue;
-
-                        if (centerX >= box.x && centerX <= box.x + box.width && centerY >= box.y && centerY <= box.y + box.height) {
-                            let sourceC = -1, sourceR = -1;
-                            for (let sc = 0; sc < this.columns.length; sc++) {
-                                const sr = this.columns[sc].windowIds.indexOf(sourceId);
-                                if (sr !== -1) { sourceC = sc; sourceR = sr; break; }
-                            }
-                            if (sourceC !== -1 && sourceR !== -1) {
-                                this._swapGridSlots(sourceC, sourceR, c, r);
-                                didChange = true;
-                                swapped = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
+        const toLeft = action === "consume_left";
+        if (!toLeft && action !== "consume_right") return false;
+        if (col.visible.length > 1) {
+            this.remove(window);
+            const at = this.columns.indexOf(col) + (toLeft ? 0 : 1);
+            this.columns.splice(at, 0, NiriGrid._createColumn([window]));
+            return true;
         }
-
-        return didChange;
+        const neighbour = columns[index + (toLeft ? -1 : 1)];
+        if (!neighbour || !this._canJoin(neighbour, window, height, gap)) return false;
+        this._moveInto(neighbour, window);
+        return true;
     }
 
     swapWindows(winA, winB) {
-        const idA = this.getWindowId(winA);
-        const idB = this.getWindowId(winB);
-        let cA = -1, rA = -1, cB = -1, rB = -1;
+        const colA = this.findColumn(winA);
+        const colB = this.findColumn(winB);
+        if (!colA || !colB || winA === winB) return false;
 
-        for (let c = 0; c < this.columns.length; c++) {
-            const r1 = this.columns[c].windowIds.indexOf(idA);
-            if (r1 !== -1) { cA = c; rA = r1; }
-            const r2 = this.columns[c].windowIds.indexOf(idB);
-            if (r2 !== -1) { cB = c; rB = r2; }
+        const swapped = (w) => (w === winA ? winB : (w === winB ? winA : w));
+        const swapIn = (col) => {
+            const weights = col.weights ? col.windows.map((w) => col.weights.get(w)) : null;
+            col.windows = col.windows.map(swapped);
+            col.visible = col.visible.map(swapped);
+            // A height belongs to the slot, not to the window
+            if (weights) col.weights = new Map(col.windows.map((w, row) => [w, weights[row]]));
+        };
+        swapIn(colA);
+        if (colB !== colA) {
+            swapIn(colB);
+            // A chosen width travels with its window
+            const ratio = colA.widthRatio;
+            colA.widthRatio = colB.widthRatio;
+            colB.widthRatio = ratio;
         }
-
-        if (cA !== -1 && cB !== -1) {
-            this._swapGridSlots(cA, rA, cB, rB);
-            return true;
-        }
-        return false;
+        return true;
     }
 
-    resizeWindow(window, dir, step, widthOneRatio, safeArea = null) {
-        const winId = this.getWindowId(window);
-        let col = null;
-        let colIdx = -1;
-        for (let i = 0; i < this.columns.length; i++) {
-            if (this.columns[i].windowIds.indexOf(winId) !== -1) {
-                col = this.columns[i];
-                colIdx = i;
-                break;
-            }
-        }
-        if (!col) return false;
+    /** Changes the width of a window's column, starting from the width it really has. */
+    resizeWidth(window, delta, screenWidth) {
+        const col = this.findColumn(window);
+        if (!col || col.width <= 0) return false;
+        const ratio = Math.max(0.1, Math.min(1.0, (col.width + delta) / Math.max(20, screenWidth)));
+        if (Math.abs(ratio - col.widthRatio) < 0.001) return false;
+        col.widthRatio = ratio;
+        return true;
+    }
 
-        const isVertical = (dir === "up" || dir === "down");
+    /**
+     * Moves the borders above and below a window of a shared column.
+     * @param {number} height Usable screen height
+     */
+    resizeHeight(window, topDelta, bottomDelta, height) {
+        const col = this.findColumn(window);
+        const index = col ? col.visible.indexOf(window) : -1;
+        const count = index === -1 ? 0 : col.visible.length;
+        if (count < 2) return false;
 
-        if (isVertical) {
-            const n = col.windowIds.length;
-            if (n <= 1) return false;
+        const floor = Math.floor(height * Math.min(0.1, 0.5 / count));
+        const sizes = col.visible.map((w) => w._hilbertNiriBox.height);
+        const mins = col.visible.map((w) => Math.max(floor, GeometryUtils.getMinHeight(w, height)));
+        if (!GeometryUtils.resizeStackItem(sizes, index, topDelta, bottomDelta, mins)) return false;
 
-            if (!col.heightRatios) col.heightRatios = {};
-            for (let i = 0; i < n; i++) {
-                const id = col.windowIds[i];
-                if (typeof col.heightRatios[id] !== "number") {
-                    col.heightRatios[id] = 1.0 / n;
-                }
-            }
-
-            const rIdx = col.windowIds.indexOf(winId);
-            const currentRatio = col.heightRatios[winId];
-            const baseStep = (typeof step === "number" && step > 0 && safeArea && safeArea.height > 100)
-                ? Math.max(0.01, Math.min(0.4, step / safeArea.height))
-                : 0.05;
-            let delta = (dir === "down") ? baseStep : -baseStep;
-
-            const adjacentIdx = rIdx < n - 1 ? rIdx + 1 : rIdx - 1;
-            const adjacentId = col.windowIds[adjacentIdx];
-            const adjacentRatio = col.heightRatios[adjacentId];
-
-            // Dynamic minimum ratio & sign-preserving clamping (never inverts direction even with 11+ stacked windows)
-            const minRatio = Math.min(0.1, 0.5 / n);
-            if (delta > 0) {
-                const maxGrow = Math.max(0, adjacentRatio - minRatio);
-                delta = Math.min(delta, maxGrow);
-            } else if (delta < 0) {
-                const maxShrink = Math.max(0, currentRatio - minRatio);
-                delta = -Math.min(-delta, maxShrink);
-            }
-            if (delta === 0) return false;
-
-            col.heightRatios[winId] = currentRatio + delta;
-            col.heightRatios[adjacentId] = adjacentRatio - delta;
-            return true;
-        } else {
-            const isEdge = (colIdx === 0 || colIdx === this.columns.length - 1);
-            const defaultRatio = this.columns.length === 1 ? widthOneRatio : (this.columns.length === 2 || isEdge ? 0.5 : 0.45);
-            const currentRatio = col.widthRatio || defaultRatio;
-            const baseStep = (typeof step === "number" && step > 0 && safeArea && safeArea.width > 100)
-                ? Math.max(0.01, Math.min(0.4, step / safeArea.width))
-                : 0.05;
-            col.widthRatio = currentRatio + ((dir === "right") ? baseStep : -baseStep);
-            if (col.widthRatio < 0.1) col.widthRatio = 0.1;
-            if (col.widthRatio > 1.0) col.widthRatio = 1.0;
-            return true;
-        }
+        // Rescale so windows of this column that are away keep their share
+        const weights = col.weights || new Map(col.windows.map((w) => [w, 1]));
+        const visibleWeight = col.visible.reduce((sum, w) => sum + weights.get(w), 0);
+        const visibleSize = sizes.reduce((sum, size) => sum + size, 0);
+        for (let i = 0; i < count; i++) weights.set(col.visible[i], sizes[i] / visibleSize * visibleWeight);
+        col.weights = weights;
+        return true;
     }
 }
-
-NiriGrid._fallbackSeq = 0;
