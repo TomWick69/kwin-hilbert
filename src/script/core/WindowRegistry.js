@@ -30,8 +30,7 @@ export function WindowRegistry(engine) {
     this.engine = engine;
     this.windows = new Map(); // window -> entry
     this.order = []; // Every registered window, in layout order
-    this.lastActiveWindow = null;
-    this.previousActiveWindow = null;
+    this.focusHistory = []; // Windows that had the focus, the latest first
 }
 
 /**
@@ -64,24 +63,14 @@ WindowRegistry.prototype._getSpawnIndex = function(window) {
     if (placement === 0) return 0; // Start
     if (placement === 1) return end; // End
 
-    // 2 = left of active, 3 = right of active. A launcher often has the focus while an app opens,
-    // so fall back to the tiled windows that had it before.
-    const candidates = [workspace.activeWindow, this.lastActiveWindow, this.previousActiveWindow];
-    for (let i = 0; i < candidates.length; i++) {
-        if (candidates[i] !== window && this.getState(candidates[i]) === "tiled") {
-            return this.order.indexOf(candidates[i]) + (placement === 3 ? 1 : 0);
-        }
-    }
-    return end;
+    // 2 = left of active, 3 = right of active
+    const active = this.findLastFocused((candidate) => candidate !== window && this.getState(candidate) === "tiled");
+    return active ? this.order.indexOf(active) + (placement === 3 ? 1 : 0) : end;
 };
 
 WindowRegistry.prototype.unregister = function(window) {
-    if (this.lastActiveWindow === window) {
-        this.lastActiveWindow = this.previousActiveWindow;
-        this.previousActiveWindow = null;
-    } else if (this.previousActiveWindow === window) {
-        this.previousActiveWindow = null;
-    }
+    const focusIndex = this.focusHistory.indexOf(window);
+    if (focusIndex !== -1) this.focusHistory.splice(focusIndex, 1);
     const index = this.order.indexOf(window);
     if (index !== -1) this.order.splice(index, 1);
     this.windows.delete(window);
@@ -97,9 +86,21 @@ WindowRegistry.prototype.getState = function(window) {
 };
 
 WindowRegistry.prototype.noteActivated = function(window) {
-    if (this.lastActiveWindow === window) return;
-    this.previousActiveWindow = this.lastActiveWindow;
-    this.lastActiveWindow = window;
+    const history = this.focusHistory;
+    if (!window || history[0] === window) return;
+    const index = history.indexOf(window);
+    if (index !== -1) history.splice(index, 1);
+    history.unshift(window);
+};
+
+/**
+ * The matching window that had the focus last. KWin gives a new window the focus before it announces it,
+ * and a launcher may have had it before that, so the active window alone is not enough.
+ * @param {function(KWin.Window): boolean} matches
+ * @returns {KWin.Window|null}
+ */
+WindowRegistry.prototype.findLastFocused = function(matches) {
+    return this.focusHistory.find(matches) || null;
 };
 
 // --- Window order ---

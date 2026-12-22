@@ -43,8 +43,8 @@ class HilbertAnimationsEffect {
     }
 
     loadConfig() {
-        const moveDur = effect.readConfig("MoveDuration", 155);
-        const popDur = effect.readConfig("PopInDuration", 135);
+        const moveDur = effect.readConfig("MoveDuration", 120);
+        const popDur = effect.readConfig("PopInDuration", 100);
         this.moveDuration = animationTime(moveDur);
         this.popInDuration = animationTime(popDur);
         this.popInScale = effect.readConfig("PopInScale", 0.89);

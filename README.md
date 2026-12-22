@@ -131,7 +131,7 @@ All 26 shortcuts are registered under **System Settings → Keyboard → Shortcu
 | :--- | :--- | :--- |
 | **Dwindle** | `Meta + Y` | Toggle split direction (horizontal ↔ vertical) |
 | **Dwindle** | `Meta + Shift + Y` | Toggle pseudo-tiling mode |
-| **Master & Stack** | `Meta + Return` | Promote focused window to Master |
+| **Main Tile** | `Meta + Return` | Make the focused window the master, or in Dwindle swap it with the largest tile (press again to swap back) |
 | **Columns (Niri)** | `Meta + ;` / `Meta + '` | Scroll columns left / right |
 | **Columns (Niri)** | `Meta + [` / `Meta + ]` | Consume / expel window left / right |
 | **Columns (Niri)** | `Meta + ,` | Consume window into column |

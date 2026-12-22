@@ -50,6 +50,7 @@ export class NiriGrid {
      * neighbour in the window order; windows that are away keep their slot.
      */
     sync(windows, away) {
+        if (away.length === 0 && this._holdsExactly(windows)) return;
         const visible = new Set(windows);
         const hidden = new Set(away);
         const seated = new Set();
@@ -75,6 +76,19 @@ export class NiriGrid {
             const index = previous ? this.columns.indexOf(previous) + 1 : 0;
             this.columns.splice(index, 0, NiriGrid._createColumn([windows[i]]));
         }
+    }
+
+    /** True if the grid shows exactly these windows, in this order, and holds no others. */
+    _holdsExactly(windows) {
+        let next = 0;
+        for (let i = 0; i < this.columns.length; i++) {
+            const col = this.columns[i];
+            if (col.visible.length !== col.windows.length) return false;
+            for (let j = 0; j < col.visible.length; j++) {
+                if (col.visible[j] !== windows[next++]) return false;
+            }
+        }
+        return next === windows.length;
     }
 
     /** Removes a window from its column, and the column if that leaves it empty. */

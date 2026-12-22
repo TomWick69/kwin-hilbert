@@ -13,6 +13,7 @@ import { Logger } from "./Logger.js";
 
 const REJOIN_AFTER_FULLSCREEN_MS = 120; // Games toggle fullscreen quickly when they change video mode
 const REJOIN_AFTER_IGNORED_MS = 500; // Titles often change a few times while an app starts
+const CLOSE_BURST_MS = 50; // Windows that close within this time of each other are handled together
 const DROP_SETTLE_MS = 20; // Lets the window reach its final size after the mouse button is released
 
 export function applyEngineWindowEvents(HilbertEngine) {
@@ -232,6 +233,8 @@ export function applyEngineWindowEvents(HilbertEngine) {
             const output = WorkspaceUtils.getWindowOutput(window);
             if (output.name !== window._hilbertLastOutput) return false;
             if (window._lastHilbertLayout !== "niri-scrollable" || this.registry.getState(window) !== "tiled") return false;
+            // Sent to a monitor that shows another desktop, so it has no place there yet, only the old one here
+            if (output.name !== window._hilbertTargetOutput) return false;
             if (WindowFilter.isSuspended(window) || WorkspaceUtils.isMaximized(window)) return false;
             if (Date.now() < (window._hilbertMaxChangingUntil || 0)) return false;
             // A different size means that the app has not caught up yet, or that it is being resized
@@ -272,6 +275,8 @@ export function applyEngineWindowEvents(HilbertEngine) {
         const action = this.ruleEngine.evaluateWindow(window);
         this.registry.register(window, action);
         this.connectWindowSignals(window);
+        // KWin activates a new window before it announces it, so windowActivated came too early to be noted
+        if (workspace.activeWindow === window) this.registry.noteActivated(window);
 
         // While starting or paused, windows are only tracked
         if (this._isInitializing || this.isPaused || action === "ignore") return;
@@ -282,6 +287,10 @@ export function applyEngineWindowEvents(HilbertEngine) {
         }
         if (WindowFilter.isSuspended(window)) return;
 
+        // By the time it gets its tile, windows that opened after it may have the focus already
+        window._hilbertOpenedFrom = this.registry.findLastFocused((other) => {
+            return other !== window && this.registry.getState(other) === "tiled" && other.output === window.output;
+        });
         const launchDelay = this.configManager.getGeneralSettings().morphingLaunchDelay;
         if (launchDelay <= 0) {
             this.tileWindow(window, true);
@@ -320,10 +329,22 @@ export function applyEngineWindowEvents(HilbertEngine) {
         }
         if (!wasTiled) return;
         if (this.animationDuration > 0) {
-            this.kwinSetTimeout(() => this.retileScreen(output), this.animationDuration);
+            this.kwinSetTimeout(() => this._fillGap(output), this.animationDuration);
         } else {
-            this.retileScreen(output);
+            this._fillGap(output);
         }
+    };
+
+    /**
+     * Lays out a monitor after a window closed. The first gap is filled at once. If more windows close right
+     * after it, the others are resized only once more at the end, instead of once for every closed window.
+     */
+    HilbertEngine.prototype._fillGap = function(output) {
+        const now = Date.now();
+        const inBurst = now - this._lastCloseMs < CLOSE_BURST_MS;
+        this._lastCloseMs = now;
+        if (inBurst) this.retileAll();
+        else this.retileScreen(output);
     };
 
     /** Moves a window into its tile and makes sure that it gets there. */

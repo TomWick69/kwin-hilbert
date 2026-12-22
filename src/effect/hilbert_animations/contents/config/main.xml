@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Without this file, KWin ignores the settings in [Effect-hilbert_animations] of kwinrc. Same defaults as in main.js. -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+    <group name="">
+        <!-- Milliseconds at the normal animation speed of Plasma -->
+        <entry name="MoveDuration" type="UInt"><default>120</default><max>2000</max></entry>
+        <entry name="PopInDuration" type="UInt"><default>100</default><max>2000</max></entry>
+        <!-- Size at which a new window starts to grow, 1 = full size -->
+        <entry name="PopInScale" type="Double"><default>0.89</default><min>0.1</min><max>1</max></entry>
+        <entry name="ExcludedWindowClasses" type="String"><default>krunner,yakuake,plasmashell,org.kde.plasmashell,spectacle,org.kde.spectacle,org.kde.hilbert.tray,kscreenlocker,org.kde.kscreenlocker_greet,sddm,sddm-greeter,sddm-greeter-qt6,polkit,org.kde.polkit-kde-authentication-agent-1,org.kde.kdialog</default></entry>
+    </group>
+</kcfg>

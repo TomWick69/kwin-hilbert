@@ -64,7 +64,7 @@ Hilbert is **100% event-driven** and does **not** poll or run on a continuous `s
 | `cycle_layout` | Next layout on the current monitor | `Meta+Space` |
 | `toggle_floating` | Tiled ↔ floating | `Meta+Shift+F` |
 | `toggle_maximize` | Maximized ↔ restored; leaves fullscreen | `Meta+F` |
-| `promote_master` | Make the active window the master | `Meta+Return` |
+| `promote_master` | Make the active window the master, or in Dwindle swap it with the largest tile and back | `Meta+Return` |
 | `togglesplit` | Dwindle: switch the split direction | `Meta+Y` |
 | `pseudotile` | Dwindle: keep the window's own size inside its tile | `Meta+Shift+Y` |
 | `scroll_left` / `scroll_right` | Columns: scroll the view | `Meta+;` / `Meta+'` |
@@ -123,6 +123,13 @@ Built-in actions are called `hilbert_<action>`. Custom ones are called `hilbert_
 3. **No Hardware Animations in JavaScript:**
    * *The Quirk:* KWin Plasma 6 completely isolates JavaScript scripts from the hardware-accelerated VSync animation pipeline. We cannot write smooth JS window morphing algorithms without causing tearing and desyncs.
    * *Our Workaround:* Hilbert comes with its own KWin effect, `hilbert_animations`, which animates new windows and moves on KWin's side. If you use the *Geometry Change* effect from the KDE Store, the installer turns it off, because both would animate the same moves.
+   * *Changing the speed:* Plasma's own animation speed applies. To change only Hilbert's animations, set the milliseconds yourself (the defaults are 120 and 100):
+     ```bash
+     kwriteconfig6 --file kwinrc --group Effect-hilbert_animations --key MoveDuration 155
+     kwriteconfig6 --file kwinrc --group Effect-hilbert_animations --key PopInDuration 135
+     qdbus6 org.kde.KWin /Effects org.kde.kwin.Effects.reconfigureEffect hilbert_animations
+     ```
+     `PopInScale` (0.89) is the size at which a new window starts to grow, and `ExcludedWindowClasses` lists apps that are not animated.
 
 ---
 

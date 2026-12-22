@@ -16,7 +16,6 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, QTimer, pyqtProperty, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBusConnection, QDBusMessage, QDBusPendingCallWatcher, QDBusPendingReply
 from PyQt6.QtGui import QAction, QIcon
-from PyQt6.QtQml import QQmlApplicationEngine
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 SCRIPT_ID = "org.kde.kwin.hilbert"
@@ -347,12 +346,8 @@ class TrayApp:
         self.backend = Backend()
         self.app.aboutToQuit.connect(self.backend.save)
 
-        self.engine = QQmlApplicationEngine()
-        self.engine.rootContext().setContextProperty("backend", self.backend)
-        self.engine.load(str(Path(__file__).with_name("SettingsWindow.qml")))
-        if not self.engine.rootObjects():
-            sys.exit("Failed to load SettingsWindow.qml. The tray needs Kirigami, which comes with Plasma.")
-        self.window = self.engine.rootObjects()[0]
+        self.engine = None
+        self.window = None  # Created when it is opened for the first time
 
         self.menu = QMenu()
         self.action_show = QAction("Open Settings")
@@ -395,7 +390,22 @@ class TrayApp:
             print("Hilbert is turned off, so the tray quits too")
             self.app.quit()
 
+    def create_window(self):
+        """Loads the settings window. It takes more memory than the rest of the tray, and most sessions never open it."""
+        from PyQt6.QtQml import QQmlApplicationEngine
+        self.engine = QQmlApplicationEngine()
+        self.engine.rootContext().setContextProperty("backend", self.backend)
+        self.engine.load(str(Path(__file__).with_name("SettingsWindow.qml")))
+        if not self.engine.rootObjects():
+            self.engine = None
+            self.show_problem("The settings window could not be loaded. It needs Kirigami, which comes with Plasma.")
+            return False
+        self.window = self.engine.rootObjects()[0]
+        return True
+
     def toggle_window(self):
+        if self.window is None and not self.create_window():
+            return
         if self.window.property("visible"):
             self.window.setProperty("visible", False)
             return
